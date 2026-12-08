@@ -1,4 +1,6 @@
-use std::{env, fs, io, os::unix::fs::PermissionsExt, path::PathBuf};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::{env, fs, io, path::PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AgentKind {
@@ -154,14 +156,27 @@ fn detect_available(path: Option<&std::ffi::OsStr>) -> Vec<AgentKind> {
 }
 
 fn executable_on_path(executable: &str, path: Option<&std::ffi::OsStr>) -> bool {
+    #[cfg(windows)]
+    let executable = format!("{executable}.exe");
     path.into_iter()
         .flat_map(env::split_paths)
-        .map(|directory| directory.join(executable))
+        .map(|directory| directory.join(&executable))
         .any(|candidate| {
-            candidate.metadata().is_ok_and(|metadata| {
-                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-            })
+            candidate
+                .metadata()
+                .is_ok_and(|metadata| is_executable(&metadata))
         })
+}
+
+fn is_executable(metadata: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        metadata.is_file()
+    }
 }
 
 fn config_path(xdg: Option<&std::ffi::OsStr>, home: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
@@ -245,14 +260,17 @@ mod tests {
     fn detection_and_cycling_are_deterministic_and_persistent() {
         let directory = temporary_directory();
         fs::create_dir_all(&directory).unwrap();
-        fs::write(directory.join("codex"), "").unwrap();
-        fs::write(directory.join("claude"), "").unwrap();
         for executable in ["codex", "claude"] {
-            let mut permissions = fs::metadata(directory.join(executable))
-                .unwrap()
-                .permissions();
-            permissions.set_mode(0o755);
-            fs::set_permissions(directory.join(executable), permissions).unwrap();
+            #[cfg(windows)]
+            let executable = format!("{executable}.exe");
+            let executable = directory.join(executable);
+            fs::write(&executable, "").unwrap();
+            #[cfg(unix)]
+            {
+                let mut permissions = fs::metadata(&executable).unwrap().permissions();
+                permissions.set_mode(0o755);
+                fs::set_permissions(&executable, permissions).unwrap();
+            }
         }
         assert_eq!(
             detect_available(Some(directory.as_os_str())),
