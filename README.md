@@ -72,7 +72,11 @@ You only need `bd` on `PATH` to browse. Starting work sessions additionally requ
 | `Tab` / `Shift-Tab` | Select relationships in the issue screen |
 | `1` / `2` / `3` | Show active, ready, or closed issues |
 | `s` | Cycle priority, updated, and created sorting |
-| `/` / `x` | Filter issues / clear the filter |
+| `/` / `x` | Search loaded rows / clear local search |
+| `f` | Edit Beads list filters |
+| `y` | Ask Beads why the selected issue is ready or blocked |
+| `t` | Browse the dependency tree with `←` and `→` to collapse and expand |
+| `h` | Inspect recorded revisions. Press Space to mark a base, then Enter on another revision to compare |
 | `w` / `W` | Start work / force a foreground agent session |
 | `a` / `A` | Select the next / previous installed agent |
 | `r` | Refresh in the background |
@@ -83,6 +87,20 @@ You only need `bd` on `PATH` to browse. Starting work sessions additionally requ
 Click an issue or relationship to select it; double-click the same row to open it. Click a visible footer control to run its keyboard action (the agent control cycles forward). Blank space, borders, and clipped controls do nothing.
 
 The mouse wheel scrolls the pane beneath the pointer. `Page Up` and `Page Down` move through longer previews and issue bodies without changing the selected issue.
+
+In Why or the tree, press Enter to follow a link and Esc to return. Repeated tree
+nodes marked `deduped` jump to their first occurrence. Use `<` and `>` to pan long
+lines. History shows the metadata fields published by `bd versions`. Beads
+1.4.0 reports snapshot size but omits the saved issue contents. Backspace
+returns to the revision list. Browsing never turns recording on.
+
+In the filter editor, type one value such as `status=open`, `state=closed`
+or `id=proj-123` and press Enter to add it. Use arrows and Delete to remove
+an entry, or `x` with an empty input to reset. Press Enter on empty input
+to apply, or Esc to cancel. Values within a filter are alternatives.
+`state` aliases `status`, so use one spelling throughout. Explicit statuses
+replace the Active defaults. Closed fixes the status, and Ready rejects ID
+filters. Local search still applies immediately to the resulting rows.
 
 ## From bead to work session
 
@@ -99,7 +117,10 @@ The agent receives the bead ID—not a copied task description—and is instruct
 3. Stop if the task is blocked; otherwise claim it and create a focused branch.
 4. Implement, validate, and update Beads as appropriate.
 
-Closed, blocked, and deferred beads are rejected before launch. Foreground sessions temporarily release the terminal and restore `btui` when the agent exits. Herdr sessions preserve live login, trust, confirmation, timeout, and focus failures for inspection instead of silently deleting useful state.
+Closed, blocked, and deferred beads are rejected before launch. A separate
+`!` marks dependency blocking even for an open issue. A `?` means eligibility
+is unknown and launch is unavailable. On older releases only explicit
+membership in the full ready list can satisfy the dependency check. Foreground sessions temporarily release the terminal and restore `btui` when the agent exits. Herdr sessions preserve live login, trust, confirmation, timeout, and focus failures for inspection instead of silently deleting useful state.
 
 The active agent is visible in the footer and saved to `$XDG_CONFIG_HOME/btui/config.toml`, falling back to `~/.config/btui/config.toml`. Executable detection does not imply authentication; first-run setup remains an explicit decision in the launched agent.
 
@@ -109,18 +130,40 @@ The active agent is visible in the footer and saved to `$XDG_CONFIG_HOME/btui/co
 - Extended issue details load in the background and are cached by identity and freshness.
 - Nearby relationships warm concurrently so following one often feels immediate.
 - Independent, bounded viewports keep long lists and issue bodies under control.
-- Beads 1.3 event hints coalesce external changes into background refreshes when the workspace journal is enabled. Older binaries and disabled journals keep revision polling; a 30-second reconciliation refresh covers changes outside the feed.
-- `btui` never enables the journal itself. Workspace owners can opt in with `bd config set events-journal true`; all writers need journal coverage. Embedded CLI contracts are tested against Beads 1.2.2 and 1.3.0.
-- Wide terminals use side-by-side panes; narrow terminals stack them automatically.
+- Wide terminals use side-by-side panes and narrow terminals stack them automatically.
 
-The tested embedded JSON matrix is Beads 1.2.2 legacy output and Beads 1.3.0
-with `BD_JSON_ENVELOPE` unset, `0`, or `1`. `btui` inherits your choice and accepts
-both raw payloads and schema-1 envelopes for list, enriched show, and revision
-status. Unsupported schemas, malformed responses, and truncated snapshots produce
-visible errors while retaining the last good view. Structured failures preserve
-both stdout and stderr diagnostics. Event JSONL framing remains separate.
-See [qualification evidence and limits](docs/beads-1.3-migration.md#json-envelope-qualification).
-This does not claim compatibility with an untested Beads v2.0 release.
+## Beads compatibility
+
+Browsing requires a working `bd` CLI and a workspace it can read.
+Linux x86-64 embedded tests passed with **1.2.2, 1.3.0, 1.3.4 and 1.4.0**
+in separate fresh stores. Those versions also passed against standalone Dolt
+2.6.0. **Proxied-server browsing is unavailable** on these pins. The backend
+is absent in 1.2.2 and later tested versions refuse strict read-only access.
+Ask the owner for a supported workspace. See the [support matrix, source comparison and PTY measurements](docs/beads-compatibility.md).
+
+**Beads 1.4.0 migration is irreversible.** A new binary can refuse even reads
+against an older database. Leave the decision to the workspace owner. Back up
+with the matching old tools and coordinate every client before upgrading.
+Never run an older bd on a migrated store. Read the
+[upstream upgrade notes](https://github.com/gastownhall/beads/releases/tag/v1.4.0).
+btui never requests migration or bypasses a schema refusal.
+
+### Optional faster notification
+
+btui checks the revision every two seconds, requests a full refresh every
+30 seconds and supports manual refresh with `r`. Unsupported or disabled
+journals keep this polling path. Owners who want event notifications can run
+`bd config set events-journal true` in a compatible workspace. Ensure every
+writer, including agents and CI, records events. The journal is clone-local,
+has no backfill and can miss syncs or other writes. btui never enables it.
+A lost or pruned feed triggers reconciliation and retry. Events can save
+unnecessary detail reads, but burst latency varies.
+
+btui inherits your JSON output choice. Raw JSON and schema-1 envelopes are
+supported. Explicit `BD_JSON_ENVELOPE` modes were [tested on 1.3.0](docs/beads-1.3-migration.md#json-envelope-qualification).
+Unsupported schemas, malformed responses and truncated snapshots produce
+visible errors while retaining the last good view. Failures preserve both
+stdout and stderr diagnostics.
 
 ## Update checks
 

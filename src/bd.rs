@@ -1,7 +1,56 @@
+pub mod capability;
+pub mod history;
+pub(crate) mod optional;
+pub mod readiness;
+pub mod tree;
 use std::{io, process::Command};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Deserializer};
+
+use capability::{Capabilities, Feature, Unavailable, classify};
+
+fn validate_id(id: &str) -> Result<()> {
+    anyhow::ensure!(
+        !id.is_empty() && !id.starts_with('-') && !id.contains(char::is_whitespace),
+        "invalid issue ID"
+    );
+    Ok(())
+}
+pub(crate) fn dependency_tree(
+    reader: &optional::Reader,
+    caps: &Capabilities,
+    id: &str,
+) -> Result<tree::Tree, Unavailable> {
+    caps.require(Feature::Tree)?;
+    validate_id(id).map_err(classify)?;
+    let mut args = vec![
+        "--readonly",
+        "dep",
+        "tree",
+        id,
+        "--json",
+        "--max-depth",
+        "32",
+    ];
+    if caps.require(Feature::RowLimit).is_ok() {
+        args.extend(["--max-rows", "500"]);
+    }
+    run(reader, &args)
+        .and_then(|bytes| tree::parse(&bytes, id))
+        .map_err(classify)
+}
+pub(crate) fn versions(
+    reader: &optional::Reader,
+    caps: &Capabilities,
+    id: &str,
+) -> Result<history::History, Unavailable> {
+    caps.require(Feature::Versions)?;
+    validate_id(id).map_err(classify)?;
+    run(reader, &["--readonly", "versions", id, "--json"])
+        .and_then(|bytes| history::parse(&bytes, id))
+        .map_err(classify)
+}
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct Issue {
@@ -122,6 +171,10 @@ pub struct ListOptions {
 
 pub trait IssueSource: Send + Sync + 'static {
     fn list(&self, options: ListOptions) -> Result<Vec<Issue>>;
+    fn filtered(&self, options: ListOptions, filters: &[String]) -> Result<Vec<Issue>> {
+        anyhow::ensure!(filters.is_empty(), "filters unsupported");
+        self.list(options)
+    }
     fn show(&self, id: &str) -> Result<Issue>;
     fn revision(&self) -> Result<String>;
 }
@@ -129,6 +182,9 @@ pub trait IssueSource: Send + Sync + 'static {
 pub struct CliSource;
 
 impl IssueSource for CliSource {
+    fn filtered(&self, options: ListOptions, filters: &[String]) -> Result<Vec<Issue>> {
+        filtered_with(&ProcessRunner, options, filters)
+    }
     fn list(&self, options: ListOptions) -> Result<Vec<Issue>> {
         list(options)
     }
@@ -155,6 +211,57 @@ pub fn revision() -> Result<String> {
 }
 
 fn list_with(runner: &impl CommandRunner, options: ListOptions) -> Result<Vec<Issue>> {
+    filtered_with(runner, options, &[])
+}
+
+// --state is a hidden alias. bd silently prefers --status when both
+// are provided, and rejects --id for its blocker-aware Ready query.
+pub fn validate_filters(view: ListView, filters: &[String]) -> Result<()> {
+    let mut status_key = None;
+    let mut statuses = Vec::new();
+    for token in filters {
+        let Some((key, value)) = token.split_once('=') else {
+            bail!("Use status=open, state=open or id=issue-id")
+        };
+        anyhow::ensure!(
+            !value.is_empty()
+                && !value.contains([',', '='])
+                && !value.contains(char::is_whitespace)
+                && !value.starts_with('-'),
+            "Enter one value per filter"
+        );
+        match key {
+            "id" => anyhow::ensure!(
+                view != ListView::Ready,
+                "Remove ID filters before using Ready"
+            ),
+            "status" | "state" => {
+                anyhow::ensure!(
+                    view != ListView::Closed,
+                    "Closed already fixes status. Remove status/state filters first"
+                );
+                anyhow::ensure!(
+                    status_key.is_none_or(|k| k == key),
+                    "state aliases status. Use only one spelling"
+                );
+                status_key = Some(key);
+                statuses.push(value);
+            }
+            _ => bail!("Expected status, state or id"),
+        }
+    }
+    anyhow::ensure!(
+        statuses.len() < 2 || !statuses.iter().any(|s| s.eq_ignore_ascii_case("all")),
+        "all cannot be combined with another status"
+    );
+    Ok(())
+}
+fn filtered_with(
+    runner: &impl CommandRunner,
+    options: ListOptions,
+    filters: &[String],
+) -> Result<Vec<Issue>> {
+    validate_filters(options.view, filters)?;
     let mut arguments = vec![
         "--readonly".to_owned(),
         "list".to_owned(),
@@ -163,18 +270,26 @@ fn list_with(runner: &impl CommandRunner, options: ListOptions) -> Result<Vec<Is
         "0".to_owned(),
     ];
     match options.view {
+        ListView::Active if filters.iter().any(|f| !f.starts_with("id=")) => {}
         ListView::Active => {
             arguments.extend(["--status".to_owned(), "open,in_progress,blocked".to_owned()])
         }
         ListView::Ready => arguments.push("--ready".to_owned()),
         ListView::Closed => arguments.extend(["--status".to_owned(), "closed".to_owned()]),
     }
+    arguments.extend(filters.iter().map(|token| format!("--{token}")));
     arguments.extend(["--sort".to_owned(), options.sort.label().to_owned()]);
     if options.sort != ListSort::Priority {
         arguments.push("--reverse".to_owned());
     }
     let references: Vec<&str> = arguments.iter().map(String::as_str).collect();
-    let output = run(runner, &references)?;
+    let output = run(runner, &references).map_err(|error| {
+        if filters.is_empty() {
+            error
+        } else {
+            anyhow::anyhow!("{}", classify(error))
+        }
+    })?;
     parse_issues(&output)
         .map_err(|error| anyhow::anyhow!("bd list returned unexpected JSON: {error:#}"))
 }
@@ -192,7 +307,7 @@ fn show_with(runner: &impl CommandRunner, id: &str) -> Result<Issue> {
             "--include-dependents",
         ],
     )?;
-    parse_issue(&output)
+    parse_issue(&output, id)
         .map_err(|error| anyhow::anyhow!("bd show returned unexpected JSON: {error:#}"))
 }
 
@@ -221,9 +336,25 @@ trait CommandRunner {
 
 struct ProcessRunner;
 
+fn readonly_command() -> Command {
+    without_migration_consent("bd")
+}
+
+pub(crate) fn without_migration_consent(program: &str) -> Command {
+    let mut command = Command::new(program);
+    for key in [
+        "BD_ALLOW_MIGRATE",
+        "BD_ALLOW_REMOTE_MIGRATE",
+        "BD_IGNORE_SCHEMA_SKEW",
+    ] {
+        command.env_remove(key);
+    }
+    command
+}
+
 impl CommandRunner for ProcessRunner {
     fn run(&self, arguments: &[&str]) -> io::Result<CommandResult> {
-        let output = Command::new("bd").args(arguments).output()?;
+        let output = readonly_command().args(arguments).output()?;
         Ok(CommandResult {
             success: output.status.success(),
             stdout: output.stdout,
@@ -237,6 +368,10 @@ fn run(runner: &impl CommandRunner, arguments: &[&str]) -> Result<Vec<u8>> {
         .run(arguments)
         .context("could not start bd; install Beads and ensure `bd` is on PATH")?;
 
+    checked_output(output)
+}
+
+fn checked_output(output: CommandResult) -> Result<Vec<u8>> {
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
     if !output.success {
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
@@ -249,7 +384,29 @@ fn run(runner: &impl CommandRunner, arguments: &[&str]) -> Result<Vec<u8>> {
         }
         // Keep both streams verbatim: structured errors carry optional code/hint
         // fields, and plain notices must not hide a stdout command failure.
-        bail!("bd failed: {}", diagnostics.join("\n"));
+        let detail = diagnostics.join("\n");
+        if diagnostics.iter().any(|text| {
+            serde_json::from_str::<serde_json::Value>(text).is_ok_and(|value| {
+                value["code"] == "proxy.readonly.unsupported"
+                    || value["data"]["code"] == "proxy.readonly.unsupported"
+            })
+        }) {
+            bail!(
+                "bd refuses read-only access via proxied-server. Ask the owner for a supported workspace. bd failed: {detail}"
+            );
+        }
+        let lower = detail.to_ascii_lowercase();
+        if lower.contains("schema version mismatch")
+            || lower.contains("cannot migrate")
+            || lower.contains("newer schema")
+            || lower.contains("migration required")
+            || lower.contains("bd migrate schema")
+        {
+            bail!(
+                "Schema mismatch. Ask the owner before irreversible migration. bd failed: {detail}"
+            );
+        }
+        bail!("bd failed: {detail}");
     }
     if !stderr.is_empty() {
         bail!("bd returned a diagnostic: {stderr}");
@@ -314,25 +471,77 @@ fn parse_response<T: serde::de::DeserializeOwned>(json: &[u8]) -> Result<T> {
 }
 
 fn parse_issues(json: &[u8]) -> Result<Vec<Issue>> {
-    parse_response(json)
+    let rows: Vec<serde_json::Value> = parse_response(json)?;
+    rows.into_iter()
+        .map(|row| {
+            anyhow::ensure!(row.is_object(), "expected named issue fields");
+            let issue: Issue = serde_json::from_value(row)?;
+            anyhow::ensure!(
+                !issue.id.trim().is_empty() && !issue.status.trim().is_empty(),
+                "missing issue identity or status"
+            );
+            Ok(issue)
+        })
+        .collect()
 }
 
-fn parse_issue(json: &[u8]) -> Result<Issue> {
+fn parse_issue(json: &[u8], id: &str) -> Result<Issue> {
     let mut issues = parse_issues(json)?;
-    issues.pop().context("bd show returned no issue")
+    anyhow::ensure!(issues.len() == 1, "expected exactly one issue");
+    let issue = issues.pop().context("bd show returned no issue")?;
+    anyhow::ensure!(issue.id == id, "bd show returned a different issue");
+    Ok(issue)
 }
 
 // A feed is an optional invalidation hint, never a replacement for bd list/show.
-// Keeping one coalesced dirty bit bounds memory even when writers outpace frames.
+// A sparse journal row cannot stand in for enriched list/show output.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Operation {
+    Create,
+    Update,
+    Close,
+    Delete,
+    DepAdd,
+    DepRemove,
+    Comment,
+}
+
+#[derive(Debug, Deserialize)]
+struct Projection {
+    id: String,
+    #[serde(default)]
+    is_blocked: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct Record {
+    seq: u64,
+    op: Operation,
+    issue_id: String,
+    // Required even when the value is explicitly null.
+    #[serde(deserialize_with = "Option::deserialize")]
+    issue: Option<Projection>,
+}
+
+// Retain at most one affected identity. Mixed bursts, graph changes and
+// uncertain coverage promote to full invalidation without a growing queue.
 #[derive(Clone, Debug, Default)]
 pub struct EventUpdate {
     pub changed: bool,
+    pub affected: Option<String>,
     pub error: Option<String>,
 }
 
 #[derive(Default)]
 struct EventState {
     update: EventUpdate,
+    // seen validates wire order. Only a successful post-notification list
+    // can acknowledge delivered and advance the restart cursor.
+    seen: u64,
+    delivered: Option<u64>,
+    in_flight: Option<u64>,
+    rebaselining: bool,
     cursor: u64,
     end: Option<FeedEnd>,
 }
@@ -341,6 +550,7 @@ struct EventState {
 enum FeedEnd {
     Unavailable,
     Rebaseline(u64),
+    Interrupted(String),
     Failed(String),
 }
 
@@ -352,6 +562,23 @@ pub struct EventMonitor {
 
 const EVENT_RECORD_LIMIT: u64 = 4 * 1024 * 1024;
 const EVENT_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[cfg(test)]
+impl EventMonitor {
+    pub(crate) fn fixture() -> Self {
+        Self {
+            state: Default::default(),
+            stop: std::sync::mpsc::channel().0,
+            worker: None,
+        }
+    }
+
+    pub(crate) fn feed_update(&self, seq: u64, id: &str) {
+        let row = serde_json::json!({"seq":seq,"op":"update","issue_id":id,"issue":{"id":id}});
+        read_event_output(format!("{row}\n").as_bytes(), &self.state);
+        assert_eq!(self.state.lock().unwrap().seen, seq);
+    }
+}
 
 impl EventMonitor {
     pub fn start() -> Result<Self> {
@@ -376,24 +603,38 @@ impl EventMonitor {
                     let cursor = {
                         let mut state = shared.lock().expect("events state poisoned");
                         state.end = None;
+                        state.delivered = None;
+                        state.seen = state.cursor;
                         state.cursor
                     };
                     let outcome = follow_events(command(cursor), &shared, &stopped);
                     let Some(outcome) = outcome else { break };
                     let mut state = shared.lock().expect("events state poisoned");
+                    state.delivered = None;
+                    state.in_flight = None;
+                    state.update.affected = None;
                     match outcome {
                         FeedEnd::Unavailable => {
                             state.cursor = 0;
+                            state.seen = 0;
                             state.update.error = None;
                         }
                         FeedEnd::Rebaseline(head) => {
-                            state.cursor = head;
+                            state.cursor = 0;
+                            state.rebaselining = true;
+                            state.seen = head;
                             state.update.changed = true;
                             state.update.error =
                                 Some("event history expired; refreshing from bd".into());
                         }
+                        FeedEnd::Interrupted(error) => {
+                            state.seen = state.cursor;
+                            state.update.changed = true;
+                            state.update.error = Some(error);
+                        }
                         FeedEnd::Failed(error) => {
                             state.cursor = 0;
+                            state.seen = 0;
                             state.update.changed = true;
                             state.update.error = Some(error);
                         }
@@ -401,6 +642,16 @@ impl EventMonitor {
                     drop(state);
                     if stopped.recv_timeout(retry).is_ok() {
                         break;
+                    }
+                    // Never lose a pruned head because reconciliation was slow
+                    // or failed. Polling and manual refresh can still recover.
+                    while shared.lock().expect("events state poisoned").rebaselining {
+                        if stopped
+                            .recv_timeout(std::time::Duration::from_millis(50))
+                            .is_ok()
+                        {
+                            return;
+                        }
                     }
                 }
             })
@@ -414,9 +665,29 @@ impl EventMonitor {
 
     pub fn poll(&self) -> EventUpdate {
         let mut state = self.state.lock().expect("events state poisoned");
+        if state.update.changed {
+            state.delivered = Some(state.seen);
+        }
         EventUpdate {
+            affected: state.update.affected.take(),
             changed: std::mem::take(&mut state.update.changed),
             error: state.update.error.clone(),
+        }
+    }
+
+    pub fn begin_list(&self) {
+        let mut state = self.state.lock().expect("events state poisoned");
+        state.in_flight = state.delivered;
+    }
+
+    pub fn acknowledge_list(&self) {
+        let mut state = self.state.lock().expect("events state poisoned");
+        if let Some(seq) = state.in_flight.take() {
+            state.cursor = seq;
+            state.rebaselining = false;
+            if state.delivered == Some(seq) {
+                state.delivered = None;
+            }
         }
     }
 }
@@ -431,7 +702,7 @@ impl Drop for EventMonitor {
 }
 
 fn event_command(cursor: u64) -> Command {
-    let mut command = Command::new("bd");
+    let mut command = readonly_command();
     command.args([
         "--readonly",
         "events",
@@ -505,7 +776,7 @@ fn follow_events(
     }
     let mut state = state.lock().expect("events state poisoned");
     Some(state.end.take().unwrap_or_else(|| {
-        FeedEnd::Failed(format!(
+        FeedEnd::Interrupted(format!(
             "bd events stopped{}; polling continues",
             exit.map_or(String::new(), |s| format!(" ({s})"))
         ))
@@ -592,35 +863,49 @@ fn accept_event(value: serde_json::Value, state: &mut EventState) -> Result<(), 
         }
         return Err(invalid());
     }
-    let seq = value["seq"]
-        .as_u64()
-        .filter(|n| *n > 0)
-        .ok_or_else(invalid)?;
-    let op = value["op"].as_str().ok_or_else(invalid)?;
-    let id = value["issue_id"]
-        .as_str()
-        .filter(|id| !id.is_empty())
-        .ok_or_else(invalid)?;
-    let issue = value.get("issue").ok_or_else(invalid)?;
-    if !matches!(
-        op,
-        "create" | "update" | "close" | "delete" | "dep_add" | "dep_remove" | "comment"
-    ) || !(issue.is_object() && issue["id"] == id
-        || issue.is_null() && matches!(op, "delete" | "dep_add" | "dep_remove"))
+    // Serde also accepts positional arrays for structs and named objects
+    // for enums. The journal uses named records and string operations.
+    if !value.get("op").is_some_and(serde_json::Value::is_string)
+        || value
+            .get("issue")
+            .is_some_and(|issue| !issue.is_null() && !issue.is_object())
     {
         return Err(invalid());
     }
-    if seq <= state.cursor {
+    let record = Record::deserialize(&value).map_err(|_| invalid())?;
+    let Record {
+        seq,
+        op,
+        issue_id,
+        issue,
+    } = record;
+    if seq == 0
+        || issue_id.is_empty()
+        || match &issue {
+            Some(row) => row.id != issue_id,
+            None => !matches!(
+                op,
+                Operation::Delete | Operation::DepAdd | Operation::DepRemove
+            ),
+        }
+    {
+        return Err(invalid());
+    }
+    if seq <= state.seen {
         return Ok(());
     }
-    if seq != state.cursor + 1 {
+    if seq != state.seen + 1 {
         return Err(FeedEnd::Failed(
             "gap in bd events; rebuilding from bd".into(),
         ));
     }
-    // This cursor acknowledges an invalidation, not applied issue data. A retry
-    // always keeps full reconciliation; it must not be reused for delta replay.
-    state.cursor = seq;
+    // A blocked projection may be a derived cascade. Even an unblocked
+    // projection says nothing about ready membership or ordering.
+    let targeted = matches!(op, Operation::Update | Operation::Comment)
+        && issue.is_some_and(|row| !row.is_blocked)
+        && (!state.update.changed || state.update.affected.as_ref() == Some(&issue_id));
+    state.update.affected = targeted.then_some(issue_id);
+    state.seen = seq;
     state.update.changed = true;
     state.update.error = None;
     Ok(())
@@ -647,12 +932,6 @@ fn read_event_errors(reader: impl io::Read, state: &std::sync::Mutex<EventState>
             }
             Ok(count) => {
                 let text = String::from_utf8_lossy(&diagnostic);
-                if text.contains("events journal is disabled")
-                    || text.contains("unknown command \"events\"")
-                {
-                    set_feed_end(state, FeedEnd::Unavailable);
-                    return;
-                }
                 if diagnostic.iter().all(u8::is_ascii_whitespace) {
                     diagnostic.clear();
                     continue;
@@ -667,10 +946,15 @@ fn read_event_errors(reader: impl io::Read, state: &std::sync::Mutex<EventState>
                 {
                     continue;
                 }
-                set_feed_end(
-                    state,
-                    FeedEnd::Failed(format!("bd events: {}", text.trim())),
-                );
+                let message = text.trim();
+                if message == r#"Error: unknown command "events" for "bd""#
+                    || message
+                        .starts_with("note: the events journal is disabled for this workspace")
+                {
+                    set_feed_end(state, FeedEnd::Unavailable);
+                } else {
+                    set_feed_end(state, FeedEnd::Failed(format!("bd events: {message}")));
+                }
                 return;
             }
         }
@@ -683,6 +967,74 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn union_filters_keep_sort_and_ready_semantics() {
+        let filters = ["state=open", "state=closed", "id=a", "id=b"].map(String::from);
+        let runner = FakeRunner::succeeds(b"[]");
+        assert!(
+            filtered_with(
+                &runner,
+                ListOptions {
+                    view: ListView::Active,
+                    sort: ListSort::Updated
+                },
+                &filters
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert_eq!(
+            runner.calls.borrow()[0],
+            [
+                "--readonly",
+                "list",
+                "--json",
+                "--limit",
+                "0",
+                "--state=open",
+                "--state=closed",
+                "--id=a",
+                "--id=b",
+                "--sort",
+                "updated",
+                "--reverse"
+            ]
+        );
+        assert!(validate_filters(ListView::Ready, &filters).is_err());
+        assert!(validate_filters(ListView::Closed, &filters).is_err());
+        for pair in [
+            ["status=all", "status=open"],
+            ["state=open", "status=closed"],
+            ["id=foo", "id=a,b"],
+        ] {
+            assert!(validate_filters(ListView::Active, &pair.map(String::from)).is_err());
+        }
+        let runner = FakeRunner::succeeds(b"[]");
+        filtered_with(
+            &runner,
+            ListOptions {
+                view: ListView::Ready,
+                sort: ListSort::Priority,
+            },
+            &filters[..2],
+        )
+        .unwrap();
+        assert_eq!(
+            runner.calls.borrow()[0],
+            [
+                "--readonly",
+                "list",
+                "--json",
+                "--limit",
+                "0",
+                "--ready",
+                "--state=open",
+                "--state=closed",
+                "--sort",
+                "priority"
+            ]
+        );
+    }
     const LIST_FIXTURE: &[u8] = include_bytes!("../tests/fixtures/bd-list.json");
     const SHOW_FIXTURE: &[u8] = include_bytes!("../tests/fixtures/bd-show.json");
 
@@ -732,7 +1084,7 @@ mod tests {
     }
 
     // These are actual CLI captures from separate disposable embedded stores,
-    // not hand-written approximations of the two releases' wire contracts.
+    // not hand-written approximations of the releases' wire contracts.
     #[test]
     fn released_cli_contracts_match_every_view_sort_and_enriched_read() {
         for fixture in [
@@ -740,6 +1092,8 @@ mod tests {
             include_str!("../tests/fixtures/bd-1.3.0.json"),
             include_str!("../tests/fixtures/bd-1.2.2-json-matrix.json"),
             include_str!("../tests/fixtures/bd-1.3.0-json-unset.json"),
+            include_str!("../tests/fixtures/bd-1.3.4-json-unset.json"),
+            include_str!("../tests/fixtures/bd-1.4.0-json-unset.json"),
             include_str!("../tests/fixtures/bd-1.3.0-json-0.json"),
             include_str!("../tests/fixtures/bd-1.3.0-json-1.json"),
         ] {
@@ -762,6 +1116,15 @@ mod tests {
                     let runner = replay(&name);
                     let issues = list_with(&runner, ListOptions { view, sort }).unwrap();
                     let mut ids: Vec<_> = issues.iter().map(|issue| issue.id.as_str()).collect();
+                    let capture = captures.iter().find(|c| c["name"] == name).unwrap();
+                    let raw: serde_json::Value =
+                        serde_json::from_str(capture["stdout"].as_str().unwrap()).unwrap();
+                    let rows = raw.get("data").unwrap_or(&raw).as_array().unwrap();
+                    assert!(
+                        ids.iter()
+                            .copied()
+                            .eq(rows.iter().map(|row| row["id"].as_str().unwrap()))
+                    );
                     ids.sort();
                     let expected = match view {
                         ListView::Active => vec!["compat-blocked", "compat-child", "compat-ready"],
@@ -816,10 +1179,13 @@ mod tests {
         for fixture in [
             include_str!("../tests/fixtures/bd-1.2.2-json-matrix.json"),
             include_str!("../tests/fixtures/bd-1.3.0-json-unset.json"),
+            include_str!("../tests/fixtures/bd-1.3.4-json-unset.json"),
+            include_str!("../tests/fixtures/bd-1.4.0-json-unset.json"),
             include_str!("../tests/fixtures/bd-1.3.0-json-0.json"),
             include_str!("../tests/fixtures/bd-1.3.0-json-1.json"),
         ] {
             let fixture: serde_json::Value = serde_json::from_str(fixture).unwrap();
+            let mut pruned_head = None;
             for capture in fixture["captures"].as_array().unwrap() {
                 let name = capture["name"].as_str().unwrap();
                 let stdout = capture["stdout"].as_str().unwrap().as_bytes();
@@ -845,14 +1211,28 @@ mod tests {
                 }
                 if name.starts_with("events-") && !name.contains("error") {
                     let state = std::sync::Mutex::new(EventState::default());
+                    if name == "events-operations" {
+                        state.lock().unwrap().seen = pruned_head.expect("missing truncation head");
+                    }
                     read_event_output(stdout, &state);
                     read_event_errors(stderr, &state);
                     match name {
                         "events-initial-truncated" | "events-midstream-truncated" => {
-                            assert!(matches!(
-                                state.lock().unwrap().end,
-                                Some(FeedEnd::Rebaseline(_))
-                            ));
+                            let Some(FeedEnd::Rebaseline(head)) = state.lock().unwrap().end else {
+                                panic!("expected pruning diagnostic");
+                            };
+                            pruned_head = Some(head);
+                        }
+                        "events-operations" => {
+                            let state = state.lock().unwrap();
+                            assert!(state.end.is_none());
+                            assert_eq!(
+                                state.seen,
+                                pruned_head.unwrap()
+                                    + std::str::from_utf8(stdout).unwrap().lines().count() as u64
+                            );
+                            assert!(state.update.changed && state.update.affected.is_none());
+                            assert_eq!(state.cursor, 0);
                         }
                         "events-enabled" => {
                             let state = state.lock().unwrap();
@@ -935,7 +1315,7 @@ mod tests {
     #[test]
     fn structured_event_stderr_retains_code_and_hint_with_bounded_input() {
         for envelope in [false, true] {
-            let payload = serde_json::json!({"error":"denied","code":"refused","hint":"retry"});
+            let payload = serde_json::json!({"error":"denied: backend not supported","code":"refused","hint":"retry"});
             let value = if envelope {
                 serde_json::json!({"schema_version":1,"data":payload})
             } else {
@@ -948,7 +1328,7 @@ mod tests {
             let Some(FeedEnd::Failed(message)) = &state.end else {
                 panic!("expected fallback")
             };
-            for field in ["denied", "refused", "retry"] {
+            for field in ["denied: backend not supported", "refused", "retry"] {
                 assert!(message.contains(field));
             }
         }
@@ -1038,19 +1418,48 @@ mod tests {
     }
 
     #[test]
+    fn proxy_refusal_explains_the_limit_without_retrying_writable() {
+        let diagnostic = r#"{"code":"proxy.readonly.unsupported","error":"strict readonly is unavailable","mutates":false,"reason":"design","schema_version":1}"#;
+        for text in [
+            diagnostic.to_owned(),
+            format!(r#"{{"schema_version":1,"data":{diagnostic}}}"#),
+        ] {
+            let runner = FakeRunner::returns(Ok(CommandResult {
+                success: false,
+                stdout: text.as_bytes().to_vec(),
+                stderr: b"notice".to_vec(),
+            }));
+            let error = run(&runner, &["--readonly", "list", "--json"])
+                .unwrap_err()
+                .to_string();
+            assert!(error.starts_with("bd refuses read-only access via proxied-server"));
+            assert!(error.contains(&text) && error.contains("notice"));
+            assert_eq!(runner.calls.borrow().len(), 1);
+        }
+    }
+
+    #[test]
     fn schema_refusal_keeps_the_upstream_migration_guidance() {
-        let fixture: serde_json::Value = serde_json::from_str(include_str!(
-            "../tests/fixtures/bd-1.3.0-schema-refusal.json"
-        ))
-        .unwrap();
-        let diagnostic = fixture["stderr"].as_str().unwrap();
-        let runner = FakeRunner::exits_with(diagnostic);
-        let error = list_with(&runner, ListOptions::default())
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("database is at v53, binary expects v66"));
-        assert!(error.contains("read-only open cannot migrate"));
-        assert_eq!(error, format!("bd failed: {}", diagnostic.trim()));
+        for (capture, versions) in [
+            (
+                include_str!("../tests/fixtures/bd-1.3.0-schema-refusal.json"),
+                "database is at v53, binary expects v66",
+            ),
+            (
+                include_str!("../tests/fixtures/bd-1.4.0-schema-refusal.json"),
+                "database is at v66, binary expects v74",
+            ),
+        ] {
+            let fixture: serde_json::Value = serde_json::from_str(capture).unwrap();
+            let diagnostic = fixture["stderr"].as_str().unwrap();
+            let runner = FakeRunner::exits_with(diagnostic);
+            let error = list_with(&runner, ListOptions::default())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(versions));
+            assert!(error.contains("irreversible migration"));
+            assert!(error.ends_with(diagnostic.trim()));
+        }
     }
 
     #[test]
@@ -1069,6 +1478,81 @@ mod tests {
                 "--json"
             ]
         );
+    }
+
+    #[test]
+    fn only_the_batch_seen_before_list_dispatch_can_be_acknowledged() {
+        let monitor = EventMonitor::fixture();
+        let notify = |seq| {
+            let record = serde_json::json!({"seq":seq,"op":"update","issue_id":"x",
+                "issue":{"id":"x","title":"historical"}});
+            assert!(accept_event(record, &mut monitor.state.lock().unwrap()).is_ok());
+            assert!(monitor.poll().changed);
+        };
+        monitor.begin_list();
+        notify(1);
+        monitor.acknowledge_list();
+        assert_eq!(monitor.state.lock().unwrap().cursor, 0);
+        monitor.begin_list();
+        notify(2);
+        monitor.acknowledge_list();
+        assert_eq!(monitor.state.lock().unwrap().cursor, 1);
+        monitor.begin_list();
+        // Failed/superseded reads never acknowledge.
+        monitor.begin_list();
+        assert_eq!(monitor.state.lock().unwrap().cursor, 1);
+        monitor.acknowledge_list();
+        assert_eq!(monitor.state.lock().unwrap().cursor, 2);
+    }
+
+    #[test]
+    fn projections_are_sparse_and_cascades_widen_invalidation() {
+        let mut state = EventState::default();
+        for (seq, op, issue, target) in [
+            (1, "comment", serde_json::json!({"id":"x"}), Some("x")),
+            (
+                2,
+                "update",
+                serde_json::json!({"id":"x","is_blocked":false}),
+                Some("x"),
+            ),
+            (
+                3,
+                "update",
+                serde_json::json!({"id":"x","is_blocked":true}),
+                None,
+            ),
+            (4, "dep_remove", serde_json::Value::Null, None),
+        ] {
+            let record = serde_json::json!({"seq":seq,"op":op,"issue_id":"x","issue":issue});
+            assert!(accept_event(record, &mut state).is_ok());
+            assert_eq!(state.update.affected.as_deref(), target);
+        }
+        assert_eq!(state.cursor, 0);
+        let missing = serde_json::json!({"seq":5,"op":"delete","issue_id":"x"});
+        assert!(accept_event(missing, &mut state).is_err());
+        assert_eq!(state.seen, 4);
+        let mut clone = EventState::default();
+        let first = serde_json::json!({"seq":1,"op":"comment","issue_id":"y","issue":{"id":"y"}});
+        assert!(accept_event(first, &mut clone).is_ok());
+        assert_eq!(clone.update.affected.as_deref(), Some("y"));
+    }
+
+    #[test]
+    fn readonly_commands_strip_migration_consent() {
+        for command in [readonly_command(), event_command(0)] {
+            for key in [
+                "BD_ALLOW_MIGRATE",
+                "BD_ALLOW_REMOTE_MIGRATE",
+                "BD_IGNORE_SCHEMA_SKEW",
+            ] {
+                assert!(
+                    command
+                        .get_envs()
+                        .any(|(name, value)| name == key && value.is_none())
+                );
+            }
+        }
     }
 
     #[test]
@@ -1098,14 +1582,16 @@ mod tests {
             assert!(accept_event(record, &mut state).is_ok());
             assert!(!state.update.changed);
         }
-        assert_eq!(state.cursor, 7);
+        assert_eq!(state.seen, 7);
+        assert_eq!(state.cursor, 0);
         let gap =
             serde_json::json!({"seq":9,"op":"update","issue_id":"test-1","issue":{"id":"test-1"}});
         assert!(matches!(
             accept_event(gap, &mut state),
             Err(FeedEnd::Failed(_))
         ));
-        assert_eq!(state.cursor, 7);
+        assert_eq!(state.seen, 7);
+        assert_eq!(state.cursor, 0);
     }
 
     #[test]
@@ -1127,6 +1613,9 @@ mod tests {
     fn malformed_incomplete_oversized_and_unknown_records_fail_closed() {
         for input in [
             "not json\n".to_owned(),
+            r#"{"seq":1,"op":{"update":null},"issue_id":"x","issue":{"id":"x"}}"#.to_owned() + "\n",
+            "[1,\"update\",\"x\", [\"x\", false]]\n".to_owned(),
+            "{\"seq\":1,\"op\":\"update\",\"issue_id\":\"x\",\"issue\":[\"x\",false]}\n".to_owned(),
             "{\"seq\":".to_owned(),
             "x".repeat(EVENT_RECORD_LIMIT as usize + 1),
             "{\"seq\":1,\"op\":\"future\",\"issue_id\":\"x\",\"issue\":{\"id\":\"x\"}}\n"
@@ -1139,7 +1628,9 @@ mod tests {
                 state.lock().unwrap().end,
                 Some(FeedEnd::Failed(_))
             ));
-            assert_eq!(state.lock().unwrap().cursor, 0);
+            let state = state.lock().unwrap();
+            assert_eq!(state.seen, 0);
+            assert!(!state.update.changed);
         }
     }
 
@@ -1170,6 +1661,7 @@ mod tests {
         let state = Arc::new(Mutex::new(EventState {
             update: EventUpdate {
                 changed: false,
+                affected: None,
                 error: Some("previous feed failed".into()),
             },
             ..EventState::default()
@@ -1220,7 +1712,7 @@ mod tests {
                     }
                     command
                 },
-                Duration::from_millis(10),
+                Duration::from_millis(100),
             )
             .unwrap();
             let deadline = Instant::now() + Duration::from_secs(3);
@@ -1231,6 +1723,14 @@ mod tests {
                 );
                 std::thread::sleep(Duration::from_millis(5));
             }
+            monitor.begin_list();
+            if expected_cursor != 0 {
+                // Leave the first list unacknowledged past the retry deadline.
+                std::thread::sleep(Duration::from_millis(150));
+                assert!(monitor.state.lock().unwrap().rebaselining);
+                monitor.begin_list();
+            }
+            monitor.acknowledge_list();
             resume.send(()).unwrap();
             while monitor.poll().error.is_some() {
                 assert!(
@@ -1265,7 +1765,11 @@ mod tests {
             command
         }, Duration::from_millis(10)).unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
-        while monitor.state.lock().unwrap().cursor != 43 {
+        while monitor.state.lock().unwrap().seen != 43 {
+            if monitor.poll().changed {
+                monitor.begin_list();
+                monitor.acknowledge_list();
+            }
             assert!(
                 Instant::now() < deadline,
                 "feed did not resume from truncation head"
@@ -1273,7 +1777,9 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         let update = monitor.poll();
-        assert!(update.changed);
+        monitor.begin_list();
+        monitor.acknowledge_list();
+        assert_eq!(monitor.state.lock().unwrap().cursor, 43);
         assert!(update.error.is_none());
         drop(monitor);
     }
@@ -1371,7 +1877,9 @@ mod tests {
 
     #[test]
     fn show_uses_safe_id_argument_and_parses_fixture() {
-        let runner = FakeRunner::succeeds(SHOW_FIXTURE);
+        let mut fixture: serde_json::Value = serde_json::from_slice(SHOW_FIXTURE).unwrap();
+        fixture[0]["id"] = "btui--flag-like".into();
+        let runner = FakeRunner::succeeds(&serde_json::to_vec(&fixture).unwrap());
 
         let issue = show_with(&runner, "btui--flag-like").unwrap();
 
@@ -1445,6 +1953,14 @@ mod tests {
             .to_string();
 
         assert_eq!(error, "bd failed without a diagnostic");
+    }
+
+    #[test]
+    fn wrong_or_ambiguous_show_identity_cannot_supply_launch_status() {
+        assert!(show_with(&FakeRunner::succeeds(SHOW_FIXTURE), "other").is_err());
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(SHOW_FIXTURE).unwrap();
+        let duplicate = serde_json::to_vec(&[&rows[0], &rows[0]]).unwrap();
+        assert!(show_with(&FakeRunner::succeeds(&duplicate), "btui-1").is_err());
     }
 
     #[test]

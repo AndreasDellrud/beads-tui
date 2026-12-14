@@ -1,7 +1,7 @@
 use std::{
     env, io,
     path::PathBuf,
-    process::{Command, ExitStatus, Output},
+    process::{ExitStatus, Output},
     sync::mpsc::{self, Receiver, TryRecvError},
     thread,
 };
@@ -20,19 +20,29 @@ pub struct WorkRequest {
 }
 
 impl WorkRequest {
-    pub fn for_issue(issue: &Issue, repository: PathBuf) -> Result<Self, String> {
-        match issue.status.as_str() {
-            "closed" => return Err(format!("{} is closed and cannot be started", issue.id)),
-            "blocked" => {
-                return Err(format!(
-                    "{} is blocked; resolve its dependencies before starting work",
-                    issue.id
-                ));
-            }
-            "deferred" => return Err(format!("{} is deferred and cannot be started", issue.id)),
-            _ => {}
+    pub(crate) fn check_status(id: &str, status: &str) -> Result<(), String> {
+        match status {
+            "closed" => Err(format!("{id} is closed and cannot be started")),
+            "blocked" => Err(format!(
+                "{id} is blocked; resolve its dependencies before starting work"
+            )),
+            "deferred" => Err(format!("{id} is deferred and cannot be started")),
+            _ => Ok(()),
         }
+    }
 
+    pub fn for_issue(
+        issue: &Issue,
+        repository: PathBuf,
+        blocked: Result<bool, String>,
+    ) -> Result<Self, String> {
+        Self::check_status(&issue.id, &issue.status)?;
+        if blocked? {
+            return Err(format!(
+                "{} is dependency blocked. Press y to see why",
+                issue.id
+            ));
+        }
         Ok(Self {
             issue_id: issue.id.clone(),
             repository,
@@ -47,9 +57,9 @@ pub fn prompt_for(issue_id: &str) -> String {
         "Begin implementation of Beads task {issue_id} in this repository.\n\n\
          Before changing files:\n\
          1. Read AGENTS.md and any repository instructions.\n\
-         2. Run `bd prime` and `bd show {issue_id}`. Read its dependencies, comments, and acceptance criteria, and confirm it is ready.\n\
+         2. Never authorize a schema upgrade or bypass schema checks. If the workspace needs migration, stop and ask its owner. Run `bd prime` and `bd show {issue_id}`. Read its dependencies, comments, and acceptance criteria, and confirm it is ready.\n\
          3. If it is blocked, stop and report the blocker instead of implementing it.\n\
-         4. Claim it with `bd update {issue_id} --claim`.\n\
+         4. Claim it with `bd update {issue_id} --claim`. If the claim fails, stop and report the refusal.\n\
          5. Create or switch to a focused feature branch unless the repository workflow says otherwise. If you started in a detached managed worktree, create the branch in that worktree before committing.\n\n\
          Then implement the task, run the repository's validation, and update or close the Beads task as appropriate. Keep Beads canonical; do not rely on a task-description copy in this prompt."
     )
@@ -107,7 +117,7 @@ pub struct ProcessRunner;
 
 impl CommandRunner for ProcessRunner {
     fn output(&self, command: &CommandSpec) -> io::Result<Output> {
-        let mut process = Command::new(&command.program);
+        let mut process = crate::bd::without_migration_consent(&command.program);
         process.args(&command.args);
         if let Some(cwd) = &command.cwd {
             process.current_dir(cwd);
@@ -116,7 +126,7 @@ impl CommandRunner for ProcessRunner {
     }
 
     fn status(&self, command: &CommandSpec) -> io::Result<ExitStatus> {
-        let mut process = Command::new(&command.program);
+        let mut process = crate::bd::without_migration_consent(&command.program);
         process.args(&command.args);
         if let Some(cwd) = &command.cwd {
             process.current_dir(cwd);
@@ -604,14 +614,29 @@ mod tests {
 
     #[test]
     fn request_keeps_beads_canonical_and_rejects_ineligible_statuses() {
-        let request = WorkRequest::for_issue(&issue_with_status("open"), "/repo".into()).unwrap();
+        let request =
+            WorkRequest::for_issue(&issue_with_status("open"), "/repo".into(), Ok(false)).unwrap();
         assert!(request.prompt.contains("bd show btui-abc.1"));
         assert!(request.prompt.contains("AGENTS.md"));
         assert!(request.prompt.contains("bd update btui-abc.1 --claim"));
+        assert!(request.prompt.contains("If the claim fails, stop"));
+        assert!(request.prompt.contains("migration, stop"));
         assert!(!request.prompt.contains("Must not enter prompt"));
 
+        for flag in [
+            Ok(true),
+            Err("missing flag".into()),
+            Err("read failed".into()),
+        ] {
+            assert!(
+                WorkRequest::for_issue(&issue_with_status("open"), "/repo".into(), flag).is_err()
+            );
+        }
         for status in ["blocked", "closed", "deferred"] {
-            assert!(WorkRequest::for_issue(&issue_with_status(status), "/repo".into()).is_err());
+            assert!(
+                WorkRequest::for_issue(&issue_with_status(status), "/repo".into(), Ok(false))
+                    .is_err()
+            );
         }
     }
 

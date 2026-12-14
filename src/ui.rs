@@ -24,12 +24,18 @@ const YELLOW: Color = Color::Rgb(249, 226, 175);
 const RED: Color = Color::Rgb(243, 139, 168);
 
 pub fn draw(frame: &mut Frame, app: &mut App, agent: Option<AgentKind>) {
+    if let Some(panel) = &app.panel {
+        draw_panel(frame, panel);
+        return;
+    }
     if app.screen == Screen::Issue {
         draw_issue_screen(frame, app, agent);
     } else {
         draw_browser_screen(frame, app, agent);
     }
-    draw_update_notice(frame, app.updates.state());
+    if app.screen == Screen::Issue || app.applied_filters.is_empty() {
+        draw_update_notice(frame, app.updates.state());
+    }
     if app.update_info_open {
         draw_update_overlay(
             frame,
@@ -55,7 +61,11 @@ fn draw_browser_screen(frame: &mut Frame, app: &mut App, agent: Option<AgentKind
     draw_detail(frame, detail, app);
     let (status_area, keybindings_area) = footer_areas(page[2]);
     draw_browser_status(frame, status_area, app);
-    draw_keybindings(frame, keybindings_area, browser_keybindings(agent));
+    draw_keybindings(
+        frame,
+        keybindings_area,
+        keybindings(Screen::Browser, agent, keybindings_area.width),
+    );
 }
 
 fn draw_issue_screen(frame: &mut Frame, app: &mut App, agent: Option<AgentKind>) {
@@ -161,7 +171,7 @@ fn draw_issue_screen(frame: &mut Frame, app: &mut App, agent: Option<AgentKind>)
     let (status_area, keybindings_area) = footer_areas(page[2]);
     let status = if let Some(status) = work_status_line(app) {
         status
-    } else if let Some(error) = &app.error {
+    } else if let Some(error) = app.read_error() {
         Line::styled(
             format!(" error · {error} · r retry "),
             Style::default().fg(RED),
@@ -174,10 +184,14 @@ fn draw_issue_screen(frame: &mut Frame, app: &mut App, agent: Option<AgentKind>)
     } else if let Some(error) = &app.event_refresh_error {
         event_status_line(error)
     } else {
-        Line::default()
+        Line::styled(app.dependency_status(), Style::default().fg(YELLOW))
     };
     frame.render_widget(Paragraph::new(status), status_area);
-    draw_keybindings(frame, keybindings_area, issue_keybindings(agent));
+    draw_keybindings(
+        frame,
+        keybindings_area,
+        keybindings(Screen::Issue, agent, keybindings_area.width),
+    );
 }
 
 fn draw_update_notice(frame: &mut Frame, state: &UpdateState) {
@@ -290,8 +304,17 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
         app.visible.len(),
         app.issues.len(),
         if app.issues.len() == 1 { "" } else { "s" },
-        app.view.label(),
-        app.sort.label(),
+        if app.applied_options.view == crate::bd::ListView::Active
+            && app
+                .applied_filters
+                .iter()
+                .any(|token| !token.starts_with("id="))
+        {
+            "custom"
+        } else {
+            app.applied_options.view.label()
+        },
+        app.applied_options.sort.label(),
         if app.showing_refresh {
             " · refreshing…"
         } else {
@@ -318,6 +341,24 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
         ),
         area,
     );
+    if !app.applied_filters.is_empty() && area.height >= 3 {
+        let mut summary = Rect::new(area.x, area.y + 1, area.width, 1);
+        if let UpdateState::Available(notice) = app.updates.state() {
+            let text = if area.width < 36 {
+                " u · update".to_owned()
+            } else {
+                format!(" u · btui {} available ", notice.available)
+            };
+            let notice = Line::styled(text, Style::default().fg(GREEN));
+            let width = (notice.width() as u16).min(area.width);
+            summary.width -= width;
+            frame.render_widget(notice, Rect::new(summary.right(), summary.y, width, 1));
+        }
+        frame.render_widget(
+            Line::styled(app.applied_filters.join(" "), Style::default().fg(YELLOW)),
+            summary,
+        );
+    }
 }
 
 fn draw_list(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -359,7 +400,15 @@ fn draw_list(frame: &mut Frame, area: Rect, app: &mut App) {
                     ),
                 ),
                 Span::styled(
-                    format!(" {}  ", issue.id),
+                    format!(
+                        "{} {}  ",
+                        match app.blocked(&issue.id) {
+                            Some(true) => " !",
+                            None => " ?",
+                            _ => "",
+                        },
+                        issue.id
+                    ),
                     selected_row_style(Style::default().fg(MUTED), is_selected),
                 ),
                 Span::styled(&issue.title, selected_style),
@@ -372,7 +421,7 @@ fn draw_list(frame: &mut Frame, area: Rect, app: &mut App) {
 fn draw_detail(frame: &mut Frame, area: Rect, app: &mut App) {
     let text = match &app.detail {
         Some(issue) => issue_text(issue),
-        None if app.error.is_some() => Text::from(Line::styled(
+        None if app.read_error().is_some() => Text::from(Line::styled(
             "Beads is unavailable",
             Style::default().fg(RED),
         )),
@@ -625,7 +674,7 @@ fn event_status_line(error: &str) -> Line<'static> {
 fn draw_browser_status(frame: &mut Frame, area: Rect, app: &App) {
     let line = if let Some(status) = work_status_line(app) {
         status
-    } else if let Some(error) = &app.error {
+    } else if let Some(error) = app.read_error() {
         Line::from(vec![
             Span::styled(
                 " error ",
@@ -679,7 +728,7 @@ fn draw_browser_status(frame: &mut Frame, area: Rect, app: &App) {
             ),
         ])
     } else {
-        Line::default()
+        Line::styled(app.dependency_status(), Style::default().fg(YELLOW))
     };
     frame.render_widget(Paragraph::new(line), area);
 }
@@ -689,16 +738,33 @@ fn draw_keybindings(frame: &mut Frame, area: Rect, line: Line<'static>) {
 }
 
 // Labels are shared by rendering and hit testing, including Unicode cell widths.
-fn controls(screen: Screen, agent: Option<AgentKind>) -> Vec<(String, KeyCode)> {
-    let agent = agent.map_or("no agent", AgentKind::display_name);
+fn controls(
+    screen: Screen,
+    agent: Option<AgentKind>,
+    width: u16,
+) -> (Vec<(String, KeyCode)>, &'static str) {
+    let compact = width < 190;
+    let label = |full: &str, short: &str| {
+        if compact {
+            short.to_owned()
+        } else {
+            full.to_owned()
+        }
+    };
+    let agent = match agent {
+        Some(AgentKind::Claude) if compact => "Claude",
+        Some(kind) => kind.display_name(),
+        None => "no agent",
+    };
     let mut controls = match screen {
         Screen::Browser => vec![
-            ("enter details".into(), KeyCode::Enter),
+            (label("enter details", "enter"), KeyCode::Enter),
             ("1 active".into(), KeyCode::Char('1')),
             ("2 ready".into(), KeyCode::Char('2')),
             ("3 closed".into(), KeyCode::Char('3')),
             ("s sort".into(), KeyCode::Char('s')),
-            ("/ filter".into(), KeyCode::Char('/')),
+            ("f filters".into(), KeyCode::Char('f')),
+            (label("/ filter", "/ find"), KeyCode::Char('/')),
             ("x clear".into(), KeyCode::Char('x')),
         ],
         Screen::Issue => vec![
@@ -709,32 +775,35 @@ fn controls(screen: Screen, agent: Option<AgentKind>) -> Vec<(String, KeyCode)> 
         ],
     };
     controls.extend([
-        (format!("w start {agent}"), KeyCode::Char('w')),
-        ("a/A agent".into(), KeyCode::Char('a')),
-        ("r refresh".into(), KeyCode::Char('r')),
+        ("y why".into(), KeyCode::Char('y')),
+        ("t tree".into(), KeyCode::Char('t')),
+        (label("h history", "h hist"), KeyCode::Char('h')),
+        (
+            if compact {
+                format!("w {agent}")
+            } else {
+                format!("w start {agent}")
+            },
+            KeyCode::Char('w'),
+        ),
+        (label("a/A agent", "a/A"), KeyCode::Char('a')),
+        (label("r refresh", "r load"), KeyCode::Char('r')),
         ("q quit".into(), KeyCode::Char('q')),
-        ("u updates".into(), KeyCode::Char('u')),
+        (label("u updates", "u info"), KeyCode::Char('u')),
     ]);
-    controls
+    (controls, if compact { " " } else { "   " })
 }
 
-fn keybindings(screen: Screen, agent: Option<AgentKind>) -> Line<'static> {
+fn keybindings(screen: Screen, agent: Option<AgentKind>, width: u16) -> Line<'static> {
+    let (controls, gap) = controls(screen, agent, width);
     let mut spans = vec![Span::raw(" ")];
-    for (index, (label, _)) in controls(screen, agent).into_iter().enumerate() {
+    for (index, (label, _)) in controls.into_iter().enumerate() {
         if index > 0 {
-            spans.push(Span::raw("   "));
+            spans.push(Span::raw(gap));
         }
         spans.push(Span::raw(label));
     }
     Line::from(spans).style(Style::default().fg(MUTED))
-}
-
-fn browser_keybindings(agent: Option<AgentKind>) -> Line<'static> {
-    keybindings(Screen::Browser, agent)
-}
-
-fn issue_keybindings(agent: Option<AgentKind>) -> Line<'static> {
-    keybindings(Screen::Issue, agent)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -761,14 +830,15 @@ pub fn click_target(
     let (_, footer) = footer_areas(page[2]);
     if footer.contains(position) {
         let mut x = footer.x.saturating_add(1);
-        for (label, key) in controls(app.screen, agent) {
+        let (controls, gap) = controls(app.screen, agent, footer.width);
+        for (label, key) in controls {
             let width = Span::raw(label).width() as u16;
             let end = x.saturating_add(width);
             // A clipped control must not activate a partially hidden action.
             if end <= footer.right() && column >= x && column < end {
                 return Some(ClickTarget::Key(key));
             }
-            x = end.saturating_add(3);
+            x = end.saturating_add(gap.len() as u16);
         }
         return None;
     }
@@ -847,9 +917,104 @@ fn selected_row_style(style: Style, selected: bool) -> Style {
     if selected { style.bg(SURFACE) } else { style }
 }
 
+fn draw_panel(frame: &mut Frame, panel_state: &crate::app::Panel) {
+    use crate::app::Content;
+    let [header, body, footer] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Min(1),
+        Constraint::Length(2),
+    ])
+    .areas(frame.area());
+    frame.render_widget(Clear, frame.area());
+    let mut heading = vec![Line::styled(
+        &*panel_state.title,
+        Style::default().fg(MAUVE).bold(),
+    )];
+    if let Content::Why(why) = &panel_state.content {
+        heading.push(Line::styled(
+            why.summary
+                .chars()
+                .skip(usize::from(panel_state.horizontal))
+                .collect::<String>(),
+            Style::default().fg(YELLOW),
+        ));
+    }
+    if let Content::Filters { input, error, .. } = &panel_state.content {
+        heading.push(Line::styled(
+            format!("> {input}_  {error}"),
+            Style::default().fg(YELLOW),
+        ));
+    }
+    if matches!(panel_state.content, Content::History(_)) {
+        heading.push(Line::styled(
+            "Revision metadata · snapshot contents unavailable from bd",
+            Style::default().fg(MUTED),
+        ));
+    }
+    frame.render_widget(Paragraph::new(heading), header);
+    let offset = panel_state
+        .index
+        .saturating_add(1)
+        .saturating_sub(body.height.into());
+    let rows: Vec<_> = panel_state
+        .rows()
+        .into_iter()
+        .enumerate()
+        .skip(offset)
+        .take(body.height.into())
+        .map(|(i, row)| {
+            Line::styled(
+                row,
+                selected_row_style(Style::default().fg(INK), i == panel_state.index),
+            )
+        })
+        .collect();
+    frame.render_widget(
+        Paragraph::new(rows).scroll((0, panel_state.horizontal)),
+        body,
+    );
+    frame.render_widget(
+        Paragraph::new(format!(
+            "Esc back  ↑↓ move  {} {}",
+            match (&panel_state.content, &panel_state.action) {
+                (Content::Filters { .. }, _) => "",
+                (_, None) => "<> pan",
+                (Content::Loading(_) | Content::Message(_), _) => "<> pan  r reload",
+                _ => "<> pan  Snapshot · r reload",
+            },
+            panel_state.hint()
+        ))
+        .wrap(Wrap { trim: true })
+        .style(Style::default().fg(BLUE)),
+        footer,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tree_keeps_the_selected_row_in_view_at_both_widths() {
+        let panel=crate::app::Panel{
+            action:Some(('t',"root".into())),title:"Dependency tree".into(),index:5,horizontal:0,
+            content:crate::app::Content::Tree(crate::bd::tree::parse(
+                br#"[{"id":"root"},{"id":"a"},{"id":"b"},{"id":"c"},{"id":"d"},{"id":"e","title":"Last child"}]"#,"root").unwrap()),
+        };
+        for width in [36, 140] {
+            let backend = ratatui::backend::TestBackend::new(width, 8);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            terminal.draw(|frame| draw_panel(frame, &panel)).unwrap();
+            let text: String = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            assert!(text.contains("Last child") && text.contains("Esc back"));
+        }
+    }
 
     fn rendered_updates(state: &UpdateState, width: u16, height: u16, scroll: &mut u16) -> String {
         let backend = ratatui::backend::TestBackend::new(width, height);
@@ -960,17 +1125,17 @@ mod tests {
         assert!(success.to_string().contains("Started Codex"));
         assert!(error.to_string().contains("esc dismiss"));
         assert!(
-            browser_keybindings(Some(AgentKind::Claude))
+            keybindings(Screen::Browser, Some(AgentKind::Claude), 200)
                 .to_string()
                 .contains("w start Claude Code")
         );
         assert!(
-            browser_keybindings(None)
+            keybindings(Screen::Browser, None, 200)
                 .to_string()
                 .contains("w start no agent")
         );
         assert!(
-            issue_keybindings(Some(AgentKind::Codex))
+            keybindings(Screen::Issue, Some(AgentKind::Codex), 200)
                 .to_string()
                 .contains("esc back")
         );

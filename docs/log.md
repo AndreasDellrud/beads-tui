@@ -1,5 +1,22 @@
 # Documentation log
 
+## 2026-12-15
+
+- Documented [detail refresh after a probe failure and diagnostic return during a conflicting list refresh](architecture.md#optional-beads-reads) and the [detail retry PTY command](beads-compatibility.md).
+
+## 2026-12-14
+
+- Documented [cached launch guards, detail progress and version retries](architecture.md) and [paired PTY reproduction and writer journal checks](beads-compatibility.md).
+
+- Verified [journal isolation and server recovery](beads-compatibility.md) after integration and documented [foreground detail retries](architecture.md).
+
+- Recorded [standalone and proxied-server qualification](beads-compatibility.md#standalone-and-proxied-server) with Dolt 2.6.0, strict read-only refusals, recovery and teardown.
+- Documented [optional Beads reads](architecture.md#optional-beads-reads), launch guards, list filters, dependency navigation and the revision metadata boundary.
+
+- Qualified [filesystem Dolt sync and clone restart](beads-compatibility.md#filesystem-sync-and-clone-restart) with disposable embedded Beads 1.4.0 clones and automated terminal checks.
+
+- Recorded [Beads CLI compatibility](beads-compatibility.md) through 1.4.0, the irreversible migration boundary, optional journal coverage, selective detail invalidation, recovery checks and measured PTY results.
+
 ## 2026-11-10
 
 - Prepared stable `0.4.4` from the reviewed release candidate after PR #13 passed CI and Codex review with no findings. Stable builds enable release discovery under the documented opt-out policy.
