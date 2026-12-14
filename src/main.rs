@@ -53,6 +53,7 @@ fn run(terminal: &mut ratatui::DefaultTerminal) -> Result<()> {
 
         let input = event::read()?;
         let (code, from_mouse) = match input {
+            Event::Mouse(_) if app.panel.is_some() => continue,
             Event::Mouse(mouse) => {
                 let size = terminal.size()?;
                 let area = Rect::new(0, 0, size.width, size.height);
@@ -161,6 +162,10 @@ fn run(terminal: &mut ratatui::DefaultTerminal) -> Result<()> {
             }
             _ => continue,
         };
+        if app.panel.is_some() {
+            app.panel_key(code);
+            continue;
+        }
         match update_action(code, app.update_info_open, app.filtering && !from_mouse) {
             UpdateAction::Open => {
                 app.update_info_open = true;
@@ -193,6 +198,13 @@ fn run(terminal: &mut ratatui::DefaultTerminal) -> Result<()> {
             continue;
         }
 
+        if (!app.filtering || from_mouse)
+            && let KeyCode::Char(key @ ('y' | 't' | 'h')) = code
+        {
+            app.filtering = false;
+            app.inspect(key);
+            continue;
+        }
         if app.screen == Screen::Issue {
             match code {
                 KeyCode::Char('q') if app.ensure_no_pending_launch() => return Ok(()),
@@ -233,6 +245,7 @@ fn run(terminal: &mut ratatui::DefaultTerminal) -> Result<()> {
 
         match code {
             KeyCode::Char('q') if app.ensure_no_pending_launch() => return Ok(()),
+            KeyCode::Char('f') => app.edit_filters(),
             KeyCode::Char('/') => app.filtering = true,
             KeyCode::Char('r') => app.refresh(),
             KeyCode::Enter => app.open_selected_issue(),
@@ -309,7 +322,7 @@ fn start_work(
     };
     let repository =
         std::env::current_dir().context("could not determine the current workspace")?;
-    let request = match WorkRequest::for_issue(&issue, repository) {
+    let request = match WorkRequest::for_issue(&issue, repository, app.launch_flag()) {
         Ok(request) => request,
         Err(error) => {
             app.report_work_error(error);

@@ -1,6 +1,10 @@
 # Beads 1.3 migration design
 
-Status: baseline CLI qualification complete; event invalidation implemented and locally validated. Broader release acceptance and selective replay remain open. The owner authorized and completed the live workspace upgrade to 1.3.0 on 2026-09-29. Assessed 2026-09-29 against btui source and pinned Beads v1.3.0 sources. Implementation status belongs in Beads: epic `btui-jdn`, sequenced through `btui-jdn.1`–`btui-jdn.5` (qualification, monitor, selective updates, acceptance, documentation).
+Historical design and qualification record. See the [current CLI matrix](beads-compatibility.md)
+and [event consistency model](architecture.md#event-consistency) for the
+2026-12-14 implementation and acceptance limits.
+
+Original status: baseline CLI qualification complete; event invalidation implemented and locally validated. Broader release acceptance and selective replay remain open. The owner authorized and completed the live workspace upgrade to 1.3.0 on 2026-09-29. Assessed 2026-09-29 against btui source and pinned Beads v1.3.0 sources. Implementation status belongs in Beads: epic `btui-jdn`, sequenced through `btui-jdn.1`–`btui-jdn.5` (qualification, monitor, selective updates, acceptance, documentation).
 
 ## Recommendation
 

@@ -4,6 +4,21 @@ All notable changes to `btui` are recorded here.
 
 ## Unreleased
 
+## 0.5.0 - 2026-12-15
+
+- Detect optional Beads features in the background. Press `r` in the browser or issue detail to retry a failed version check.
+- Check dependency blocking before launching work. Use batched flags on 1.4.0 and require Ready membership on older qualified versions.
+- Press `y` to see why an issue is blocked and follow links to its blockers.
+- Press `t` to explore a collapsible dependency tree and return through linked issues.
+- Press `f` on 1.4.0 to combine Beads status or state filters with IDs and local search where supported.
+- Press `h` on 1.4.0 to inspect and compare recorded revision metadata. The CLI omits snapshot contents, so issue field comparisons remain unavailable.
+- Keep unexpected event follower errors visible, including structured backend diagnostics.
+
+- Qualify standalone Dolt 2.6.0. Proxied-server browsing is unavailable on all four tested versions. 1.2.2 lacks the backend and the later pins refuse strict read-only access.
+- Qualify embedded Beads 1.3.4 and 1.4.0 alongside 1.2.2 and 1.3.0. Surface schema refusal and leave irreversible migration to workspace owners.
+- Preserve unrelated cached details on isolated journal updates and comments. Keep bd authoritative for list order, readiness and counts. Resume interrupted followers from acknowledged list checkpoints.
+- Instruct launched agents to stop if a claim fails or a workspace needs migration.
+
 ## 0.4.4 - 2026-11-10
 
 - Add bounded stable-release discovery without blocking task browsing, with an update notice and a scrollable `u` information overlay.

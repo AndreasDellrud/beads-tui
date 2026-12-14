@@ -1,0 +1,12 @@
+{
+  "args": [
+    "--readonly",
+    "list",
+    "--json",
+    "--limit",
+    "0"
+  ],
+  "exit_code": 1,
+  "stdout": "",
+  "stderr": "Error: failed to open database: schema version mismatch: database is at v66, binary expects v74; bd does not migrate a database without explicit consent — run `bd migrate schema` in that workspace to migrate, keep using a bd release that matches schema v66, or set BD_IGNORE_SCHEMA_SKEW=1 to open it anyway (queries that need what the pending migrations add still fail)\n"
+}

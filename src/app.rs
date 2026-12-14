@@ -1,3 +1,5 @@
+mod optional;
+pub use optional::{Content, Panel};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{
@@ -37,6 +39,7 @@ enum LoadRequest {
     List {
         generation: u64,
         options: ListOptions,
+        filters: Vec<String>,
     },
     Detail {
         generation: u64,
@@ -85,9 +88,10 @@ impl Loader {
                         LoadRequest::List {
                             generation,
                             options,
+                            filters,
                         } => {
                             let result = loader_source
-                                .list(options)
+                                .filtered(options, &filters)
                                 .map_err(|error| format!("{error:#}"));
                             if loader_responses
                                 .send(LoadResponse::List { generation, result })
@@ -144,11 +148,17 @@ impl Loader {
         }
     }
 
-    fn request_list(&self, generation: u64, options: ListOptions) -> Result<(), String> {
+    fn request_list(
+        &self,
+        generation: u64,
+        options: ListOptions,
+        filters: Vec<String>,
+    ) -> Result<(), String> {
         self.requests
             .send(LoadRequest::List {
                 generation,
                 options,
+                filters,
             })
             .map_err(|_| "the bd loader stopped unexpectedly".to_owned())
     }
@@ -283,6 +293,11 @@ impl Drop for Prefetcher {
 }
 
 pub struct App {
+    optional: Option<optional::Optional>,
+    blocking: optional::Blocking,
+    pub panel: Option<Panel>,
+    back: Vec<optional::Back>,
+    list_valid: bool,
     pub updates: crate::update::UpdateChecker,
     pub update_info_open: bool,
     pub update_info_scroll: u16,
@@ -291,6 +306,10 @@ pub struct App {
     pub detail: Option<Issue>,
     pub list_state: ListState,
     pub filter: String,
+    server_filters: Vec<String>,
+    pub applied_filters: Vec<String>,
+    pub applied_options: ListOptions,
+    list_error: Option<String>,
     pub filtering: bool,
     pub list_scroll: usize,
     pub preview_scroll: u16,
@@ -316,7 +335,10 @@ pub struct App {
     loader: Loader,
     generation: u64,
     detail_generation: u64,
+    changed_during_detail: HashSet<String>,
+    invalidated_during_detail: bool,
     detail_cache: HashMap<String, Issue>,
+    status_vetoes: HashMap<String, String>,
     revision: Option<String>,
     checking_revision: bool,
     refresh_after_load: bool,
@@ -333,6 +355,7 @@ const RECONCILIATION_INTERVAL: Duration = Duration::from_secs(30);
 impl App {
     pub fn load() -> Self {
         let mut app = Self::with_source(Box::new(CliSource));
+        app.optional = Some(optional::Optional::start());
         app.start_event_monitor();
         app.updates = crate::update::UpdateChecker::start();
         app
@@ -340,6 +363,11 @@ impl App {
 
     fn with_source(source: Box<dyn IssueSource>) -> Self {
         let mut app = Self {
+            optional: None,
+            blocking: Default::default(),
+            panel: None,
+            back: vec![],
+            list_valid: false,
             updates: crate::update::UpdateChecker::disabled(),
             update_info_open: false,
             update_info_scroll: 0,
@@ -348,6 +376,10 @@ impl App {
             detail: None,
             list_state: ListState::default(),
             filter: String::new(),
+            server_filters: vec![],
+            applied_filters: vec![],
+            applied_options: ListOptions::default(),
+            list_error: None,
             filtering: false,
             list_scroll: 0,
             preview_scroll: 0,
@@ -373,7 +405,10 @@ impl App {
             loader: Loader::new(source),
             generation: 0,
             detail_generation: 0,
+            changed_during_detail: HashSet::new(),
+            invalidated_during_detail: false,
             detail_cache: HashMap::new(),
+            status_vetoes: HashMap::new(),
             revision: None,
             checking_revision: false,
             refresh_after_load: false,
@@ -389,12 +424,13 @@ impl App {
 
     pub fn poll(&mut self) {
         self.updates.poll();
+        self.poll_optional();
         self.poll_work_launches();
         if let Some(monitor) = &self.event_monitor {
             let update = monitor.poll();
             self.event_refresh_error = update.error;
             if update.changed {
-                self.external_change();
+                self.apply_invalidation(update.affected.as_deref());
             }
         }
         while let Ok(response) = self.loader.responses.try_recv() {
@@ -404,22 +440,73 @@ impl App {
                         continue;
                     }
                     self.loading_list = false;
+                    // Publish each authoritative read even under continuous
+                    // writes. Its checkpoint covers only the batch at dispatch.
+                    let follow_up = self.refresh_after_load;
                     self.showing_refresh = false;
                     match result {
                         Ok(issues) => {
                             let selected_id = self.selected_issue().map(|issue| issue.id.clone());
+                            // A selective list can reveal a lost row or a changed
+                            // timestamp or status even when the journal named another issue.
+                            // Linked previews have no timestamp of their own.
+                            self.prefetch_generation = self.loader.prefetcher.invalidate();
+                            if !self.detail_cache.is_empty()
+                                || self.screen == Screen::Issue
+                                || !self.back.is_empty()
+                            {
+                                let listed: HashMap<_, _> =
+                                    issues.iter().map(|row| (row.id.as_str(), row)).collect();
+                                // A diagnostic opened before the replacement show
+                                // completes must not save the old preview.
+                                if self.screen == Screen::Issue
+                                    && self.detail.as_ref().is_some_and(|current| {
+                                        listed.get(current.id.as_str()).is_none_or(|row| {
+                                            row.status != current.status
+                                                || row.updated_at != current.updated_at
+                                        })
+                                    })
+                                {
+                                    self.mark_detail_dirty();
+                                }
+                                self.sync_saved_statuses(&listed);
+                                self.detail_cache.retain(|id, cached| {
+                                    listed.get(id.as_str()).is_some_and(|row| {
+                                        row.updated_at == cached.updated_at
+                                            && row.status == cached.status
+                                    })
+                                });
+                            }
+                            if self.issues != issues {
+                                self.invalidate_optional();
+                            }
                             self.issues = issues;
+                            if let Some(monitor) = &self.event_monitor {
+                                monitor.acknowledge_list();
+                            }
+                            if let Some(reader) = &mut self.optional {
+                                reader.list_loaded();
+                            }
+                            self.list_valid = true;
+                            self.list_error = None;
+                            self.applied_filters.clone_from(&self.server_filters);
+                            self.applied_options = ListOptions {
+                                view: self.view,
+                                sort: self.sort,
+                            };
                             self.rebuild_visible_preserving(selected_id);
                             self.refresh_open_issue_if_stale();
-                            self.error = None;
                             if self.revision.is_none() && !self.checking_revision {
                                 self.request_revision(Instant::now());
                             }
                         }
-                        Err(error) => self.error = Some(error),
+                        Err(error) => {
+                            self.invalidate_optional();
+                            self.list_valid = false;
+                            self.list_error = Some(error);
+                        }
                     }
-                    if self.refresh_after_load {
-                        self.refresh_after_load = false;
+                    if follow_up {
                         self.refresh_quietly();
                     }
                 }
@@ -432,9 +519,27 @@ impl App {
                         continue;
                     }
                     self.loading_detail = false;
+                    let changed = std::mem::take(&mut self.changed_during_detail);
                     match *result {
                         Ok(issue) => {
-                            self.detail_cache.insert(id.clone(), issue.clone());
+                            let dirty = self.invalidated_during_detail
+                                || issue
+                                    .dependencies
+                                    .iter()
+                                    .chain(&issue.dependents)
+                                    .any(|related| changed.contains(&related.id));
+                            self.force_detail_refresh = dirty;
+                            if !dirty {
+                                // Only a fresh foreground show may lift a veto
+                                // between full reconciliations.
+                                // Earlier speculative results (including their
+                                // links) must not reinstate superseded vetoes.
+                                self.prefetch_generation = self.loader.prefetcher.invalidate();
+                                self.status_vetoes.remove(&id);
+                                self.sync_saved_statuses(&HashMap::from([(id.as_str(), &issue)]));
+                                self.observe_statuses(&issue);
+                                self.detail_cache.insert(id.clone(), issue.clone());
+                            }
                             if self.screen == Screen::Issue
                                 && self.detail.as_ref().is_some_and(|current| current.id == id)
                             {
@@ -442,7 +547,13 @@ impl App {
                                     .relationships()
                                     .get(self.relationship_index)
                                     .map(|(direction, related)| (*direction, related.id.clone()));
-                                self.detail = Some(issue);
+                                // Show progress during continuous writes, but never let
+                                // an invalidated response update the launch guard or cache.
+                                if dirty {
+                                    self.detail = Some(issue);
+                                } else {
+                                    self.activate_detail(issue);
+                                }
                                 self.relationship_index = selected
                                     .and_then(|(direction, id)| {
                                         self.relationships().iter().position(
@@ -452,11 +563,23 @@ impl App {
                                         )
                                     })
                                     .unwrap_or(0);
+                                if dirty {
+                                    if self.list_valid && !self.loading_list {
+                                        self.refresh_open_issue_if_stale();
+                                    }
+                                    continue;
+                                }
                                 self.error = None;
+                                self.check_flags();
                                 self.warm_relationship_cache();
                             }
                         }
-                        Err(error) => self.error = Some(error),
+                        Err(error) => {
+                            self.detail_cache.remove(&id);
+                            self.prefetch_generation = self.loader.prefetcher.invalidate();
+                            self.force_detail_refresh = true;
+                            self.error = Some(error);
+                        }
                     }
                 }
                 LoadResponse::Prefetch {
@@ -467,7 +590,8 @@ impl App {
                     if generation == self.prefetch_generation
                         && let Ok(issue) = *result
                     {
-                        self.detail_cache.insert(id, issue);
+                        self.observe_statuses(&issue);
+                        self.detail_cache.entry(id).or_insert(issue);
                     }
                 }
                 LoadResponse::Revision(result) => {
@@ -497,7 +621,10 @@ impl App {
     pub fn tick(&mut self, now: Instant) {
         if now >= self.next_reconciliation {
             self.next_reconciliation = now + RECONCILIATION_INTERVAL;
-            self.external_change();
+            // A timer is not evidence of a write. Recheck eligibility and
+            // detail, but keep diagnostic snapshots until a change is seen.
+            self.invalidate_details();
+            self.queue_refresh();
         }
         if !self.checking_revision && now >= self.next_revision_check {
             self.request_revision(now);
@@ -505,20 +632,56 @@ impl App {
     }
 
     pub fn refresh(&mut self) {
+        self.invalidate_optional();
         self.invalidate_details();
         self.request_list(true);
     }
 
     fn invalidate_details(&mut self) {
         self.detail_cache.clear();
+        self.status_vetoes.clear();
         self.prefetch_generation = self.loader.prefetcher.invalidate();
-        self.detail_generation = self.detail_generation.wrapping_add(1);
-        self.loading_detail = false;
+        self.mark_detail_dirty();
+    }
+
+    fn mark_detail_dirty(&mut self) {
+        self.invalidated_during_detail = self.loading_detail;
         self.force_detail_refresh = true;
     }
 
     fn external_change(&mut self) {
-        self.invalidate_details();
+        self.apply_invalidation(None);
+    }
+
+    fn apply_invalidation(&mut self, affected: Option<&str>) {
+        self.invalidate_optional();
+        if let Some(id) = affected {
+            let references = |issue: &Issue| {
+                issue.id == id
+                    || issue
+                        .dependencies
+                        .iter()
+                        .chain(&issue.dependents)
+                        .any(|related| related.id == id)
+            };
+            self.detail_cache.retain(|_, issue| !references(issue));
+            self.prefetch_generation = self.loader.prefetcher.invalidate();
+            // Check unknown relationships against the completed show. Bound
+            // memory if the command stalls during a flood of distinct IDs.
+            if self.detail.as_ref().is_some_and(references)
+                || (self.loading_detail && self.changed_during_detail.len() >= 1024)
+            {
+                self.mark_detail_dirty();
+            } else if self.loading_detail {
+                self.changed_during_detail.insert(id.to_owned());
+            }
+        } else {
+            self.invalidate_details();
+        }
+        self.queue_refresh();
+    }
+
+    fn queue_refresh(&mut self) {
         if self.loading_list {
             self.refresh_after_load = true;
         } else {
@@ -536,6 +699,10 @@ impl App {
             Ok(monitor) => self.event_monitor = Some(monitor),
             Err(error) => self.event_refresh_error = Some(error.to_string()),
         }
+    }
+
+    pub fn read_error(&self) -> Option<&str> {
+        self.list_error.as_deref().or(self.error.as_deref())
     }
 
     pub fn work_issue(&self) -> Option<&Issue> {
@@ -663,18 +830,26 @@ impl App {
     }
 
     fn request_list(&mut self, show_activity: bool) {
+        self.list_valid = false;
+        self.reset_eligibility();
+        if let Some(monitor) = &self.event_monitor {
+            monitor.begin_list();
+        }
+        self.refresh_after_load = false;
         self.generation = self.generation.wrapping_add(1);
         self.loading_list = true;
         self.showing_refresh |= show_activity;
-        self.error = None;
         let options = ListOptions {
             view: self.view,
             sort: self.sort,
         };
-        if let Err(error) = self.loader.request_list(self.generation, options) {
+        if let Err(error) =
+            self.loader
+                .request_list(self.generation, options, self.server_filters.clone())
+        {
             self.loading_list = false;
             self.showing_refresh = false;
-            self.error = Some(error);
+            self.list_error = Some(error);
         }
     }
 
@@ -705,6 +880,10 @@ impl App {
     }
 
     pub fn set_view(&mut self, view: ListView) {
+        if let Err(e) = crate::bd::validate_filters(view, &self.server_filters) {
+            self.open_filter_editor(e.to_string());
+            return;
+        }
         if self.view != view {
             self.view = view;
             self.refresh();
@@ -848,6 +1027,11 @@ impl App {
     }
 
     pub fn close_issue(&mut self) {
+        if !self.restore_panel() {
+            self.return_to_browser();
+        }
+    }
+    fn return_to_browser(&mut self) {
         self.detail_generation = self.detail_generation.wrapping_add(1);
         self.loading_detail = false;
         self.screen = Screen::Browser;
@@ -860,9 +1044,20 @@ impl App {
     }
 
     pub fn reload_issue(&mut self) {
+        if !self.list_valid
+            || self
+                .optional
+                .as_ref()
+                .is_some_and(optional::Optional::probe_failed)
+        {
+            self.refresh();
+            return;
+        }
+        self.invalidate_optional();
+        self.check_flags();
         if let Some(issue) = self.detail.clone() {
             self.detail_cache.remove(&issue.id);
-            self.loader.warm_details(Vec::new());
+            self.prefetch_generation = self.loader.prefetcher.invalidate();
             self.request_issue_detail(issue);
         }
     }
@@ -888,7 +1083,13 @@ impl App {
             .get(self.relationship_index)
             .map(|(_, issue)| (*issue).clone());
         if let Some(related) = related {
-            self.open_issue(Self::related_preview(related));
+            // An invalidated response may provide navigation targets only.
+            let preview = if self.force_detail_refresh {
+                Self::identity_preview(&related.id)
+            } else {
+                Self::related_preview(related)
+            };
+            self.open_issue(preview);
         }
     }
 
@@ -904,30 +1105,118 @@ impl App {
             .collect()
     }
 
-    fn open_issue(&mut self, preview: Issue) {
+    // A speculative or diagnostic observation can deny work but cannot
+    // grant it. Keep vetoes for linked IDs outside the browser snapshot too.
+    fn observe_status(&mut self, id: &str, status: &str) {
+        if WorkRequest::check_status(id, status).is_err() {
+            self.status_vetoes.insert(id.into(), status.into());
+            if self.loading_detail && self.detail.as_ref().is_some_and(|issue| issue.id == id) {
+                self.mark_detail_dirty();
+            }
+        }
+    }
+
+    // A cached parent can outlive a newer read of its child. Navigation
+    // must not replay the older relationship status as a fresh veto.
+    fn sync_saved_statuses(&mut self, read: &HashMap<&str, &Issue>) {
+        // Returning through a diagnostic reuses the saved issue as a
+        // preview. Its identity must follow newer reads as well as its links.
+        for saved in self.back.iter_mut().filter_map(|back| back.issue.as_mut()) {
+            if let Some(newer) = read.get(saved.id.as_str()) {
+                saved.status.clone_from(&newer.status);
+                saved.updated_at.clone_from(&newer.updated_at);
+            }
+        }
+        for parent in self
+            .detail_cache
+            .values_mut()
+            .chain(self.detail.iter_mut())
+            .chain(self.back.iter_mut().filter_map(|back| back.issue.as_mut()))
+        {
+            for link in parent.dependencies.iter_mut().chain(&mut parent.dependents) {
+                if let Some(newer) = read.get(link.id.as_str()) {
+                    link.status.clone_from(&newer.status);
+                }
+            }
+        }
+    }
+
+    fn observe_statuses(&mut self, issue: &Issue) {
+        self.observe_status(&issue.id, &issue.status);
+        for related in issue.dependencies.iter().chain(&issue.dependents) {
+            self.observe_status(&related.id, &related.status);
+        }
+    }
+
+    fn activate_detail(&mut self, issue: Issue) {
+        // Both foreground and prefetched shows can observe a status change
+        // after list dispatch. Returning to the browser must retain that guard.
+        self.reconcile_browser_status(&issue);
+        self.detail = Some(issue);
+    }
+
+    fn reconcile_browser_status(&mut self, issue: &Issue) {
+        if let Some(row) = self.issues.iter_mut().find(|row| row.id == issue.id)
+            && row.status != issue.status
+        {
+            row.status.clone_from(&issue.status);
+            if !self.filter.is_empty() {
+                self.rebuild_visible();
+            }
+        }
+    }
+
+    fn open_issue(&mut self, mut preview: Issue) {
         self.screen = Screen::Issue;
         self.relationship_index = 0;
         self.relationship_scroll = 0;
         self.issue_scroll = 0;
         self.error = None;
         self.loader.warm_details(Vec::new());
+        self.observe_status(&preview.id, &preview.status);
+        // Keep a relationship veto even if the user goes back before show
+        // completes or the fresh read fails.
+        let preview_veto = if let Some(status) = self.status_vetoes.get(&preview.id) {
+            // An earlier veto still guards work, but only the incoming
+            // preview can provide a new observation for the browser row.
+            if preview.status == *status {
+                self.reconcile_browser_status(&preview);
+            } else {
+                preview.status.clone_from(status);
+            }
+            true
+        } else {
+            false
+        };
         if let Some(cached) = self.detail_cache.get(&preview.id)
             && (preview.updated_at.is_empty() || cached.updated_at == preview.updated_at)
+            // A relationship preview has no timestamp. A cache hit must
+            // never lift a veto from the preview or browser list.
+            && (!preview_veto || cached.status == preview.status)
+            && !(WorkRequest::check_status(&cached.id, &cached.status).is_ok()
+                && self.issues.iter().any(|row| row.id == cached.id && WorkRequest::check_status(&row.id, &row.status).is_err()))
         {
-            self.detail = Some(cached.clone());
+            self.detail_generation = self.detail_generation.wrapping_add(1);
+            self.activate_detail(cached.clone());
+            self.force_detail_refresh = false;
+            self.check_flags();
             self.loading_detail = false;
             self.warm_relationship_cache();
             return;
         }
         self.detail = Some(preview.clone());
+        self.check_flags();
         self.request_issue_detail(preview);
     }
 
     fn request_issue_detail(&mut self, issue: Issue) {
         self.detail_generation = self.detail_generation.wrapping_add(1);
+        self.changed_during_detail.clear();
+        self.invalidated_during_detail = false;
         self.loading_detail = true;
         if let Err(error) = self.loader.request_detail(self.detail_generation, issue.id) {
             self.loading_detail = false;
+            self.force_detail_refresh = true;
             self.error = Some(error);
         }
     }
@@ -967,6 +1256,17 @@ impl App {
             }
         }
         ids
+    }
+
+    fn identity_preview(id: &str) -> Issue {
+        Self::related_preview(RelatedIssue {
+            id: id.into(),
+            title: "Loading linked issue".into(),
+            status: "unknown".into(),
+            priority: 0,
+            issue_type: String::new(),
+            dependency_type: String::new(),
+        })
     }
 
     fn related_preview(related: RelatedIssue) -> Issue {
@@ -1022,6 +1322,7 @@ impl App {
             .map(|(index, _)| index)
             .collect();
 
+        self.check_flags();
         let selection = selected_id
             .and_then(|id| {
                 self.visible
@@ -1046,7 +1347,7 @@ impl App {
         if self.loading_detail {
             return;
         }
-        let force = std::mem::take(&mut self.force_detail_refresh);
+        let force = self.force_detail_refresh;
         let Some(current) = self.detail.as_ref() else {
             return;
         };
@@ -1056,9 +1357,9 @@ impl App {
             .find(|issue| issue.id == current.id)
             .cloned();
         if force
-            || preview
-                .as_ref()
-                .is_none_or(|preview| preview.updated_at != current.updated_at)
+            || preview.as_ref().is_none_or(|preview| {
+                preview.updated_at != current.updated_at || preview.status != current.status
+            })
         {
             let request = preview.unwrap_or_else(|| current.clone());
             self.detail_cache.remove(&request.id);
@@ -1139,6 +1440,16 @@ mod tests {
     }
 
     impl IssueSource for FakeSource {
+        fn filtered(&self, options: ListOptions, filters: &[String]) -> Result<Vec<Issue>> {
+            let mut rows = self.list(options)?;
+            if filters == ["status=open"] {
+                rows.retain(|row| row.status == "open");
+            } else if !filters.is_empty() {
+                bail!("filters unsupported");
+            }
+            Ok(rows)
+        }
+
         fn list(&self, options: ListOptions) -> Result<Vec<Issue>> {
             self.list_calls.fetch_add(1, Ordering::SeqCst);
             self.requested.lock().unwrap().push(options);
@@ -1208,9 +1519,9 @@ mod tests {
         }
     }
 
-    struct TestHarness {
-        app: App,
-        issues: Arc<Mutex<Vec<Issue>>>,
+    pub(super) struct TestHarness {
+        pub(super) app: App,
+        pub(super) issues: Arc<Mutex<Vec<Issue>>>,
         list_calls: Arc<AtomicUsize>,
         show_calls: Arc<AtomicUsize>,
         max_active_shows: Arc<AtomicUsize>,
@@ -1247,7 +1558,7 @@ mod tests {
         }
     }
 
-    fn test_app(delay: Duration, fail: bool) -> TestHarness {
+    pub(super) fn test_app(delay: Duration, fail: bool) -> TestHarness {
         let issues = Arc::new(Mutex::new(vec![
             issue("btui-1", "v1"),
             issue("btui-2", "v1"),
@@ -1290,7 +1601,7 @@ mod tests {
         }
     }
 
-    fn wait_until(app: &mut App, condition: impl Fn(&App) -> bool) {
+    pub(super) fn wait_until(app: &mut App, condition: impl Fn(&App) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(2);
         while !condition(app) {
             assert!(Instant::now() < deadline, "timed out waiting for loader");
@@ -1337,7 +1648,8 @@ mod tests {
         assert!(app.pending_work_message().unwrap().contains("btui-1"));
         assert!(!app.ensure_no_pending_launch());
         app.dismiss_work_error();
-        let request = WorkRequest::for_issue(&issue("btui-1", "v1"), "/unused".into()).unwrap();
+        let request =
+            WorkRequest::for_issue(&issue("btui-1", "v1"), "/unused".into(), Ok(false)).unwrap();
         for agent in [AgentKind::Codex, AgentKind::Claude] {
             app.start_managed_work(request.clone(), agent, "unused".into());
             assert_eq!(app.pending_launches.len(), 1);
@@ -1604,6 +1916,206 @@ mod tests {
     }
 
     #[test]
+    fn targeted_change_keeps_unrelated_enrichment_and_uses_server_order() {
+        let mut h = test_app(Duration::from_millis(5), false);
+        wait_until(&mut h.app, |a| !a.loading_list);
+        h.app.open_selected_issue();
+        wait_until(&mut h.app, |a| !a.loading_detail);
+        let unrelated = issue("other", "same");
+        h.app.detail_cache.insert("other".into(), unrelated.clone());
+        {
+            let mut rows = h.issues.lock().unwrap();
+            rows.reverse();
+            rows[1].comment_count = 3;
+            rows[1].dependency_count = 2;
+        }
+        h.app.apply_invalidation(Some("btui-2"));
+        assert!(!h.app.detail_cache.contains_key("btui-1"));
+        assert_eq!(h.app.detail_cache.get("other"), Some(&unrelated));
+        wait_until(&mut h.app, |a| !a.loading_list && !a.loading_detail);
+        assert_eq!(h.app.issues, *h.issues.lock().unwrap());
+        assert_eq!(h.app.selected_issue().unwrap().id, "btui-1");
+        assert_eq!(h.app.detail.as_ref().unwrap().comment_count, 3);
+        h.app.apply_invalidation(Some("btui-1"));
+        assert!(!h.app.detail_cache.contains_key("btui-1"));
+        h.app.refresh();
+        assert!(h.app.detail_cache.is_empty());
+    }
+
+    #[test]
+    fn unrelated_event_skips_show_but_failed_enrichment_stays_dirty() {
+        let mut h = test_app(Duration::ZERO, false);
+        wait_until(&mut h.app, |a| !a.loading_list);
+        h.app.open_selected_issue();
+        wait_until(&mut h.app, |a| a.detail_cache.len() == 2);
+        let before = h.show_calls.load(Ordering::SeqCst);
+        h.app.apply_invalidation(Some("unrelated"));
+        wait_until(&mut h.app, |a| !a.loading_list);
+        assert_eq!(h.show_calls.load(Ordering::SeqCst), before);
+
+        let (send, responses) = mpsc::channel();
+        let _worker_replies = std::mem::replace(&mut h.app.loader.responses, responses);
+        for id in ["btui-1", "unrelated"] {
+            h.app.apply_invalidation(Some(id));
+            send.send(LoadResponse::List {
+                generation: h.app.generation,
+                result: Ok(h.app.issues.clone()),
+            })
+            .unwrap();
+            h.app.poll();
+            assert!(h.app.loading_detail);
+            send.send(LoadResponse::Detail {
+                generation: h.app.detail_generation,
+                id: "btui-1".into(),
+                result: Box::new(Err("show failed".into())),
+            })
+            .unwrap();
+            h.app.poll();
+            assert!(h.app.force_detail_refresh);
+        }
+    }
+
+    #[test]
+    fn failed_initial_show_retries_after_unrelated_list_with_same_timestamp() {
+        let mut h = test_app(Duration::ZERO, false);
+        wait_until(&mut h.app, |a| !a.loading_list);
+        let (send, responses) = mpsc::channel();
+        let _worker_replies = std::mem::replace(&mut h.app.loader.responses, responses);
+        h.app.open_selected_issue();
+        let first = h.app.detail_generation;
+        send.send(LoadResponse::Detail {
+            generation: first,
+            id: "btui-1".into(),
+            result: Box::new(Err("show failed".into())),
+        })
+        .unwrap();
+        h.app.poll();
+        assert_eq!(h.app.error.as_deref(), Some("show failed"));
+        h.app.apply_invalidation(Some("unrelated"));
+        send.send(LoadResponse::List {
+            generation: h.app.generation,
+            result: Ok(h.app.issues.clone()),
+        })
+        .unwrap();
+        h.app.poll();
+        assert!(h.app.loading_detail);
+        assert_ne!(h.app.detail_generation, first);
+        let mut detail = h.app.issues[0].clone();
+        detail.notes = "retried".into();
+        send.send(LoadResponse::Detail {
+            generation: h.app.detail_generation,
+            id: detail.id.clone(),
+            result: Box::new(Ok(detail)),
+        })
+        .unwrap();
+        h.app.poll();
+        assert_eq!(h.app.detail.as_ref().unwrap().notes, "retried");
+        assert!(!h.app.force_detail_refresh);
+    }
+
+    #[test]
+    fn delayed_show_completes_during_continuous_unrelated_writes() {
+        let mut h = test_app(Duration::from_millis(40), false);
+        wait_until(&mut h.app, |a| !a.loading_list);
+        h.app.open_selected_issue();
+        let generation = h.app.detail_generation;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while h.app.detail.as_ref().unwrap().comments.is_empty() {
+            assert!(Instant::now() < deadline);
+            h.app.apply_invalidation(Some("unrelated"));
+            h.app.poll();
+            assert_eq!(h.app.detail_generation, generation);
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(h.app.detail_cache.contains_key("btui-1"));
+    }
+
+    #[test]
+    fn cached_open_relationship_cannot_lift_a_newer_list_veto() {
+        let mut h = test_app(Duration::ZERO, false);
+        wait_until(&mut h.app, |a| a.list_valid);
+        h.app.open_selected_issue();
+        wait_until(&mut h.app, |a| a.detail_cache.contains_key("btui-2"));
+        h.issues.lock().unwrap()[1].status = "deferred".into();
+        h.app.apply_invalidation(Some("unrelated"));
+        wait_until(&mut h.app, |a| a.list_valid);
+        assert!(!h.app.detail_cache.contains_key("btui-2"));
+        h.app.open_selected_relationship();
+        assert!(h.app.loading_detail);
+        assert!(h.app.launch_flag().is_err());
+        wait_until(&mut h.app, |a| !a.loading_detail);
+        assert_eq!(h.app.work_issue().unwrap().status, "deferred");
+    }
+
+    #[test]
+    fn mixed_monitor_batches_and_revisions_publish_then_reconcile_a_delayed_show() {
+        let mut h = test_app(Duration::from_millis(40), false);
+        wait_until(&mut h.app, |a| a.revision.is_some());
+        h.app.event_monitor = Some(EventMonitor::fixture());
+        h.app.open_selected_issue();
+        let mut seq = 0;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while h.app.detail.as_ref().unwrap().comments.is_empty() {
+            assert!(Instant::now() < deadline);
+            for id in ["other-a", "other-b"] {
+                seq += 1;
+                h.app.event_monitor.as_ref().unwrap().feed_update(seq, id);
+            }
+            if !h.app.checking_revision {
+                *h.revision.lock().unwrap() = format!("commit-{seq}");
+                h.app.request_revision(Instant::now());
+            }
+            h.app.poll();
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(h.app.force_detail_refresh);
+        assert!(h.app.launch_flag().is_err());
+        assert!(!h.app.detail_cache.contains_key("btui-1"));
+        h.issues.lock().unwrap()[0].notes = "settled".into();
+        wait_until(&mut h.app, |a| {
+            !a.loading_detail && !a.loading_list && !a.checking_revision
+        });
+        assert_eq!(h.app.detail_cache["btui-1"].notes, "settled");
+        assert!(!h.app.force_detail_refresh);
+    }
+
+    #[test]
+    fn delayed_show_retries_if_newly_discovered_relationship_changed() {
+        let mut h = test_app(Duration::from_millis(10), false);
+        wait_until(&mut h.app, |a| !a.loading_list);
+        h.app.open_selected_issue();
+        assert!(h.app.detail.as_ref().unwrap().dependencies.is_empty());
+        h.app.apply_invalidation(Some("btui-2"));
+        wait_until(&mut h.app, |a| !a.loading_list && !a.loading_detail);
+        assert_eq!(
+            h.requested_shows
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|id| *id == "btui-1")
+                .count(),
+            2
+        );
+        assert_eq!(h.app.detail.as_ref().unwrap().dependencies[0].id, "btui-2");
+    }
+
+    #[test]
+    fn continuous_invalidations_publish_progress_then_converge() {
+        let mut h = test_app(Duration::from_millis(20), false);
+        h.app.apply_invalidation(Some("btui-1"));
+        h.issues.lock().unwrap().retain(|i| i.id == "btui-2");
+        wait_until(&mut h.app, |_| h.list_calls.load(Ordering::SeqCst) >= 2);
+        assert!(!h.app.issues.is_empty());
+        for next in 3..6 {
+            h.app.apply_invalidation(Some("btui-2"));
+            wait_until(&mut h.app, |_| h.list_calls.load(Ordering::SeqCst) >= next);
+            assert!(!h.app.issues.is_empty());
+        }
+        wait_until(&mut h.app, |a| !a.loading_list);
+        assert_eq!(h.app.issues, *h.issues.lock().unwrap());
+    }
+
+    #[test]
     fn invalidation_prevents_late_prefetch_from_repopulating_cache() {
         let mut harness = test_app(Duration::from_millis(30), false);
         wait_until(&mut harness.app, |app| !app.loading_list);
@@ -1622,6 +2134,77 @@ mod tests {
     }
 
     #[test]
+    fn status_search_tracks_foreground_and_prefetched_changes() {
+        for linked in [false, true] {
+            let mut h = test_app(Duration::ZERO, false);
+            let app = &mut h.app;
+            wait_until(app, |a| a.list_valid);
+            for c in "open".chars() {
+                app.push_filter(c);
+            }
+            assert_eq!(app.visible, [0, 1]);
+            h.issues.lock().unwrap()[usize::from(linked)].status = "blocked".into();
+            app.open_selected_issue();
+            if linked {
+                wait_until(app, |a| a.detail_cache.contains_key("btui-2"));
+                app.open_selected_relationship();
+                assert!(!app.loading_detail);
+            } else {
+                wait_until(app, |a| !a.loading_detail);
+            }
+            app.close_issue();
+            assert_eq!(app.visible, [usize::from(!linked)]);
+            assert_eq!(app.work_issue().unwrap().status, "open");
+            app.clear_filter();
+            assert_eq!(app.visible.len(), 2);
+        }
+    }
+
+    #[test]
+    fn compact_footer_exposes_agent_and_actions_at_common_widths() {
+        use crate::{
+            agent::AgentKind,
+            ui::{self, ClickTarget},
+        };
+        use ratatui::{Terminal, backend::TestBackend, crossterm::event::KeyCode};
+        let mut h = test_app(Duration::ZERO, false);
+        let app = &mut h.app;
+        wait_until(app, |a| a.list_valid);
+        for width in [120, 140] {
+            for (agent, name) in [
+                (Some(AgentKind::Claude), "Claude"),
+                (Some(AgentKind::Codex), "Codex"),
+                (None, "no agent"),
+            ] {
+                let mut terminal = Terminal::new(TestBackend::new(width, 30)).unwrap();
+                terminal.draw(|frame| ui::draw(frame, app, agent)).unwrap();
+                let buf = terminal.backend().buffer();
+                let footer: String = (0..width).map(|x| buf[(x, 29)].symbol()).collect();
+                assert!(footer.contains(&format!("w {name}")));
+                for (key, label) in [
+                    ('f', "f filters"),
+                    ('y', "y why"),
+                    ('t', "t tree"),
+                    ('h', "h hist"),
+                    ('w', "w "),
+                    ('a', "a/A"),
+                    ('r', "r load"),
+                    ('q', "q quit"),
+                    ('u', "u info"),
+                ] {
+                    let x = footer.find(label).unwrap() as u16;
+                    for col in x..x + label.len() as u16 {
+                        assert_eq!(
+                            ui::click_target(buf.area, app, agent, col, 29),
+                            Some(ClickTarget::Key(KeyCode::Char(key)))
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn clicks_match_rendered_rows_controls_and_scrolled_relationships() {
         use crate::ui::{self, ClickTarget};
         use ratatui::{Terminal, backend::TestBackend, crossterm::event::KeyCode};
@@ -1630,7 +2213,7 @@ mod tests {
         wait_until(&mut harness.app, |app| !app.loading_list);
         let app = &mut harness.app;
         // Verify hit testing against actual rendered text at both layout widths.
-        for width in [70, 160] {
+        for width in [69, 160] {
             let mut terminal = Terminal::new(TestBackend::new(width, 30)).unwrap();
             terminal.draw(|frame| ui::draw(frame, app, None)).unwrap();
             let area = terminal.backend().buffer().area;
@@ -1644,10 +2227,10 @@ mod tests {
             assert_eq!(hit(2, 1), None); // header
             assert_eq!(hit(1, 29), Some(ClickTarget::Key(KeyCode::Enter)));
             assert_eq!(terminal.backend().buffer()[(1, 29)].symbol(), "e");
-            assert_eq!(hit(14, 29), None); // gap between controls
+            assert_eq!(hit(6, 29), None); // gap between controls
             assert_eq!(hit(width, 29), None);
-            if width == 70 {
-                assert_eq!(hit(69, 29), None); // clipped x clear control
+            if width == 69 {
+                assert_eq!(hit(68, 29), None); // clipped control
             }
         }
         app.filtering = true;
@@ -1829,14 +2412,14 @@ mod tests {
         assert_eq!(app.issues, issues);
         assert_eq!(app.detail, detail);
         assert_eq!(app.selected_issue().unwrap().id, "btui-2");
-        assert!(app.error.as_deref().unwrap().contains("schema_version 2"));
+        assert!(app.read_error().unwrap().contains("schema_version 2"));
         send.send(LoadResponse::List {
             generation,
             result: Ok(issues),
         })
         .unwrap();
         app.poll();
-        assert!(app.error.is_none());
+        assert!(app.read_error().is_none());
     }
 
     #[test]
@@ -1845,7 +2428,7 @@ mod tests {
 
         wait_until(&mut harness.app, |app| !app.loading_list);
 
-        assert_eq!(harness.app.error.as_deref(), Some("simulated bd failure"));
+        assert_eq!(harness.app.read_error(), Some("simulated bd failure"));
     }
 
     #[test]
@@ -1987,6 +2570,22 @@ mod tests {
         harness.app.open_selected_issue();
         assert!(!harness.app.loading_detail);
         assert_eq!(harness.show_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn detail_reload_keeps_status_guard_after_return_to_browser() {
+        let mut harness = test_app(Duration::ZERO, false);
+        let app = &mut harness.app;
+        wait_until(app, |a| !a.loading_list);
+        app.open_selected_issue();
+        wait_until(app, |a| !a.loading_detail);
+        harness.issues.lock().unwrap()[0].status = "closed".into();
+        app.reload_issue();
+        wait_until(app, |a| !a.loading_detail);
+        app.close_issue();
+        let row = app.work_issue().unwrap();
+        assert_eq!(row.status, "closed");
+        assert!(WorkRequest::for_issue(row, "/unused".into(), Ok(false)).is_err());
     }
 
     #[test]

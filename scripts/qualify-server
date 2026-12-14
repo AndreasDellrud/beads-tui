@@ -1,0 +1,360 @@
+#!/usr/bin/env python3
+"""Linux PTY qualification with a private external Dolt 2.6.0. Requires pyte and Git."""
+import argparse
+import ctypes
+import json
+import os
+from pathlib import Path
+import runpy
+import secrets
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+import pyte
+
+pty = runpy.run_path(str(Path(__file__).with_name("qualify-pty")))
+require = pty["require"]
+HOST = "127.0.0.1"
+READY, BLOCKED = "qual-ready", "qual-blocked"
+
+
+def cleanup_children():
+    # A bd proxy detaches into a new session. As Linux child subreaper we
+    # inherit it, even on timeout. Never select by process name or port.
+    children = Path(f"/proc/self/task/{os.getpid()}/children")
+    for attempt in range(100):
+        try:
+            while os.waitpid(-1, os.WNOHANG)[0]:
+                pass
+        except ChildProcessError:
+            return
+        for pid in children.read_text().split():
+            try:
+                os.kill(int(pid), signal.SIGTERM if attempt < 50 else signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        time.sleep(0.05)
+    raise RuntimeError("fixture descendants survived cleanup")
+
+
+def qualify(args, root):
+    work, home, tools, server = (root / name for name in ("work", "home", "bin", "server"))
+    for directory in (work, home, tools, server):
+        directory.mkdir()
+    (tools / "git").symlink_to(shutil.which("git", path=os.defpath))
+    env = dict(PATH=str(tools), HOME=str(home), TMPDIR=str(root), LANG="C.UTF-8",
+               TERM="xterm-256color", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+               GIT_TERMINAL_PROMPT="0", GIT_ALLOW_PROTOCOL="", BTUI_UPDATE_CHECK="0",
+               BD_DISABLE_METRICS="1", BD_ACTOR="fixture", DOLT_DISABLE_METRICS="1")
+    password = secrets.token_hex(24)
+
+    def command(*argv, cwd=work, fail=False, stdin=None):
+        result = subprocess.run(argv, cwd=cwd, env=env, input=stdin, text=True,
+                                capture_output=True, timeout=90)
+        output = result.stdout + result.stderr
+        require(password not in output, "credential in command output")
+        require((result.returncode != 0) == fail, f"{argv[1:]}: {output[:800]}")
+        return (result.stdout, result.stderr) if fail else result.stdout.strip()
+
+    def bd(*argv, **kwargs):
+        return command(args.bd, *argv, **kwargs)
+
+    def read(*argv, fail=False):
+        output = bd("--readonly", *argv, "--json", fail=fail)
+        if not fail:
+            return json.loads(output)
+        for stream in output:
+            try:
+                payload = json.loads(stream)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(payload, dict):
+                error = payload.get("data", payload)
+                if isinstance(error, dict) and "code" in error:
+                    return error
+        raise RuntimeError(f"missing structured refusal: {output}")
+
+    stamp = bd("--version")
+    require(stamp.startswith(f"bd version {args.version} ("), stamp)
+    command("git", "init", "-q", "--template=", "-b", "main")
+    for key, value in (("user.name", "Fixture"), ("user.email", "fixture@example.test")):
+        command("git", "config", "--local", key, value)
+
+    def dolt(*argv, **kwargs):
+        return command(args.dolt, *argv, cwd=server, **kwargs)
+
+    dolt("config", "--global", "--add", "versioncheck.disabled", "true")
+    dolt("config", "--global", "--add", "metrics.disabled", "true")
+    require(dolt("version").splitlines()[0] == "dolt version 2.6.0", "expected Dolt 2.6.0")
+    dolt("sql", stdin=f"CREATE USER 'fixture'@'%' IDENTIFIED BY '{password}';\n"
+         "GRANT ALL PRIVILEGES ON *.* TO 'fixture'@'%';\n")
+    with socket.socket() as reservation:
+        reservation.bind((HOST, 0))
+        port = reservation.getsockname()[1]
+    result = dict(bd=stamp, dolt="2.6.0", mode=args.mode, journal=args.journal, port=port)
+    proxy = args.mode == "proxy"
+    key = "BEADS_PROXIED_SERVER_EXTERNAL_PASSWORD" if proxy else "BEADS_DOLT_PASSWORD"
+    process = None
+
+    def start():
+        nonlocal process
+        with (root / "log").open("w") as log:
+            process = subprocess.Popen(
+                [args.dolt, "sql-server", "-H", HOST, "-P", str(port),
+                 "--skip-root-user-initialization"], cwd=server, env=server_env,
+                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+        for _ in range(200):
+            log = (root / "log").read_text()
+            require(process.poll() is None, log[:600])
+            if "Server ready" in log:
+                return
+            time.sleep(0.05)
+        raise RuntimeError("Dolt did not start")
+
+    def stop():
+        process.terminate()
+        require(process.wait(timeout=10) == 0, "Dolt shutdown failed")
+
+    server_env = env.copy()
+    env[key] = password
+    flags = ["--server", "--external", "--server-host", HOST, "--server-port", str(port),
+             "--server-user", "fixture"]
+    if proxy:
+        flags = ["--proxied-server", "--proxied-server-external-host", HOST,
+                 "--proxied-server-external-port", str(port),
+                 "--proxied-server-external-user", "fixture"]
+    try:
+        start()
+        unsupported = proxy and args.version == "1.2.2"
+        init = bd("init", "--prefix", "qual", "--non-interactive", "--stealth",
+                  "--skip-hooks", "--skip-agents", *flags, fail=unsupported)
+        if unsupported:
+            require("--proxied-server is not yet implemented" in "".join(init), str(init))
+            return dict(result, outcome="proxy unavailable")
+        if proxy:
+            require("Mode: proxied-server" in init, init)
+        else:
+            info = read("dolt", "show")
+            require(info["connection_ok"] and not info["embedded"] and info["port"] == port
+                    and info["host"] == HOST and info["user"] == "fixture", str(info))
+        if args.version != "1.2.2":
+            env["BD_EVENTS_JOURNAL"] = "1" if args.journal == "on" else "0"
+        for priority, issue in enumerate((READY, BLOCKED)):
+            bd("create", "--id", issue, "--title", issue.title(), "--priority", str(priority),
+               "--type", "task", "--description", "Server fixture", "--json")
+        bd("dep", "add", BLOCKED, READY)
+        bd("comments", "add", BLOCKED, "Initial comment")
+        require("NewConnection" in (root / "log").read_text(), "no SQL connections")
+        if proxy:
+            for argv in (["list"], ["list", "--ready"], ["ready"],
+                         ["show", BLOCKED, "--include-comments", "--include-dependents"],
+                         ["vc", "status"]):
+                error = read(*argv, fail=True)
+                code = "proxy.vc.unsupported" if argv[0] == "vc" else "proxy.readonly.unsupported"
+                require(error["code"] == code and error["mutates"] is False, str(error))
+        else:
+            require([row["id"] for row in read("ready")] == [READY], "ready mismatch")
+            require(read("vc", "status")["commit"], "missing revision")
+
+        calls = root / "calls"
+        refusals = root / "refusals"
+        refusals.touch()
+        wrapper = tools / "bd"
+        wrapper.write_text(f"""#!{sys.executable} -I
+import os, sys
+args = sys.argv[1:]
+with open({str(calls)!r}, "a") as log:
+    print(os.getpid(), *args, file=log)
+listing = ["--readonly", "list", "--json", "--limit", "0"]
+allowed = [
+    listing + ["--status", "open,in_progress,blocked", "--sort", "priority"],
+    listing + ["--ready", "--sort", "priority"],
+    ["--readonly", "vc", "status", "--json"],
+    ["--readonly", "version", "--json"],
+    {(["--readonly", "blocked", "--flags", "--json"] if args.version == "1.4.0" else ["--readonly", "ready", "--limit", "0", "--json"])!r},
+]
+for issue in ({READY!r}, {BLOCKED!r}):
+    allowed.append(["--readonly", "show", "--id=" + issue, "--json",
+                    "--include-comments", "--include-dependents"])
+if len(args) == 7 and args[4].isdecimal():
+    allowed.append(["--readonly", "events", "tail", "--since", args[4], "--follow", "--json"])
+if args not in allowed:
+    open({str(root / "unsafe")!r}, "a").close()
+    sys.exit("unsafe invocation")
+if {proxy!r} and args[1] == "list":
+    import json, subprocess
+    result = subprocess.run([{args.bd!r}, *args], capture_output=True)
+    for stream in (result.stdout, result.stderr):
+        try:
+            doc = json.loads(stream)
+        except ValueError:
+            continue
+        error = doc.get("data", doc) if isinstance(doc, dict) else None
+        if (result.returncode != 0 and isinstance(error, dict)
+                and error.get("code") == "proxy.readonly.unsupported"
+                and error.get("mutates") is False):
+            with open({str(refusals)!r}, "a") as log:
+                print(os.getpid(), file=log)
+            break
+    sys.stdout.buffer.write(result.stdout)
+    sys.stderr.buffer.write(result.stderr)
+    sys.exit(result.returncode)
+os.execv({args.bd!r}, [{args.bd!r}, *args])
+""")
+        wrapper.chmod(0o700)
+        tty = pty["Terminal"](args.btui, work, env, pyte)
+        try:
+            if proxy:
+                def refused():
+                    return tty.has("bd refuses read-only access via proxied-server")
+
+                tty.wait("proxy refusal", lambda: refused() and refusals.stat().st_size)
+                for transition in (stop, start):
+                    transition()
+                    # Ratatui does not redraw an unchanged error. Match the
+                    # new list process to its own structured CLI refusal.
+                    before = len(calls.read_text().splitlines())
+                    tty.key(b"r", "retry", lambda: tty.has("refreshing"))
+                    def fresh_refusal():
+                        finished = refusals.read_text().splitlines()
+                        return refused() and not tty.has("refreshing") and any(
+                            "--readonly list" in line and line.split()[0] in finished
+                            for line in calls.read_text().splitlines()[before:])
+                    tty.wait("fresh refusal", fresh_refusal)
+                result["refusals"] = len(refusals.read_text().splitlines())
+                # This synthetic writer must find the original issue through
+                # the proxy on the restarted instance, whose log starts empty.
+                log = root / "log"
+                offset = log.stat().st_size
+                bd("comments", "add", BLOCKED, "After proxy restart")
+                require(b"NewConnection" in log.read_bytes()[offset:], "proxy failed to reconnect")
+                result["outcome"] = "strict reads refused"
+            else:
+                browse(tty, bd, stop, start, result, calls)
+            offset = len(tty.output)
+            tty.key(b"q", "quit", lambda: tty.process.poll() is not None)
+            tty.wait("restoration", lambda: tty.restored(offset))
+            require(tty.process.returncode == 0, "unclean PTY exit")
+            # A one-shot CLI read can finish after q. The follower must already
+            # be gone. Reap any adopted reads and bound their remaining lifetime.
+            session = tty.process.pid
+            pending = pty["session_pids"](session)
+            result["pending_reads"] = [line.split()[2] for line in calls.read_text().splitlines()
+                                       if int(line.split()[0]) in pending]
+            for line in calls.read_text().splitlines():
+                if "--follow" in line:
+                    pid = line.split()[0]
+                    require(not Path(f"/proc/{pid}").exists(), "event follower survived quit")
+            for _ in range(100):
+                if not pending:
+                    break
+                for pid in pending:
+                    try:
+                        os.waitpid(pid, os.WNOHANG)
+                    except ChildProcessError:
+                        pass  # Still owned by another descendant.
+                time.sleep(0.02)
+                pending = pty["session_pids"](session)
+            require(not pending, "PTY descendants survived quit")
+            require(not (root / "unsafe").exists(), "unsafe adapter invocation")
+            require(password.encode() not in tty.output, "credential displayed")
+        finally:
+            tty.close()
+        require(not command("git", "for-each-ref"), "unexpected fixture refs")
+        return result
+    finally:
+        if process and process.poll() is None:
+            stop()
+
+
+def browse(tty, bd, stop, start, result, calls):
+    launched = time.monotonic()
+
+    def following():
+        live = pty["session_pids"](tty.process.pid)
+        return any("--follow" in line and int(line.split()[0]) in live
+                   for line in calls.read_text().splitlines())
+
+    tty.wait("active", lambda: tty.has("2/2 issues · active") and tty.selected(READY))
+    tty.key(b"2", "ready", lambda: tty.has("1/1 issue · ready") and tty.selected(READY))
+    tty.key(b"1", "active", lambda: tty.has("2/2 issues · active"))
+    tty.key(b"j", "selection", lambda: tty.selected(BLOCKED))
+    tty.key(b"\r", "detail", lambda: tty.has("Initial comment", "depends on", READY))
+    tty.key(b"\r", "dependency", lambda: READY in tty.screen.display[0] and tty.has("blocks"))
+    tty.key(b"\r", "dependent", lambda: tty.has("Initial comment"))
+    bd("comments", "add", BLOCKED, "External comment")
+    result["comment_ms"] = tty.wait("comment refresh", lambda: tty.has("External comment"), 45)
+    bd("dep", "remove", BLOCKED, READY)
+    result["dependency_ms"] = tty.wait("dependency refresh", lambda:
+        tty.has("External comment") and not tty.has("depends on"), 45)
+    if not result["bd"].startswith("bd version 1.2.2 "):
+        rows = bd("--readonly", "events", "tail", "--since", "0", "--json")
+        operations = {json.loads(row)["op"] for row in rows.splitlines()}
+        if result["journal"] == "on":
+            require({"comment", "dep_add", "dep_remove"} <= operations, str(operations))
+            require(following(), "no live event follower")
+        else:
+            require(not operations, "unexpected journal records")
+        result["operations"] = sorted(operations)
+    tty.key(b"\x1b", "browser", lambda: tty.has("task browser"))
+    tty.key(b"2", "ready again", lambda: tty.has("2/2 issues · ready"))
+    stop()
+    tty.key(b"r", "disconnected", lambda: tty.has("error", "unreachable"))
+    if result["journal"] == "on":
+        # The disconnected SQL follower may still be unwinding when the
+        # list fails. Do not count it as evidence of a recovered feed.
+        tty.wait("disconnected follower exit", lambda: not following(), 20)
+        result["old_follower_exited"] = True
+    start()
+    bd("update", BLOCKED, "--title", "Back online")
+    tty.key(b"r", "recovered", lambda: tty.has("Back online", "2/2 issues · ready"))
+    if result["journal"] == "on":
+        # A failed follower can take 30 seconds to retry. Allow replay and
+        # revision polling to settle, then stay clear of reconciliation.
+        tty.wait("post-restart follower", following, 45)
+        resumed = time.monotonic()
+        tty.wait("settled feed", lambda: time.monotonic() - resumed > 4
+                 and 4 < (time.monotonic() - launched) % 30 < 18, 24)
+
+        def revision():
+            return json.loads(bd("--readonly", "vc", "status", "--json"))["commit"]
+
+        deadline = launched + ((time.monotonic() - launched) // 30 + 1) * 30 - 1
+        before = revision()
+        bd("--dolt-auto-commit", "off", "update", BLOCKED, "--title", "Feed resumed")
+        result["event_only_ms"] = tty.wait("event-only recovery", lambda: tty.has("Feed resumed"), 7)
+        require(before == revision() and following(), "unexpected commit or missing follower")
+        require(time.monotonic() < deadline, "event observation crossed reconciliation")
+    else:
+        bd("update", BLOCKED, "--title", "Polling resumed")
+        result["poll_ms"] = tty.wait("automatic recovery", lambda: tty.has("Polling resumed"), 45)
+    result["outcome"] = "recovered"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("btui", "bd", "dolt"):
+        parser.add_argument(name, type=pty["executable"])
+    parser.add_argument("version", choices=("1.2.2", "1.3.0", "1.3.4", "1.4.0"))
+    parser.add_argument("mode", choices=("server", "proxy"))
+    parser.add_argument("journal", choices=("off", "on"))
+    args = parser.parse_args()
+    if args.version == "1.2.2" and args.journal == "on":
+        parser.error("1.2.2 has no journal")
+    require(ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0, "PR_SET_CHILD_SUBREAPER failed")
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    with tempfile.TemporaryDirectory(prefix="btui-server-", dir="/tmp") as directory:
+        try:
+            result = qualify(args, Path(directory))
+        finally:
+            cleanup_children()
+    print(json.dumps(result))
+
+
+if __name__ == "__main__":
+    main()

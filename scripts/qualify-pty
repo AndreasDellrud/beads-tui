@@ -1,0 +1,786 @@
+#!/usr/bin/env python3
+"""Exercise btui in a disposable Linux PTY. Requires Python 3, pyte and Git."""
+import argparse
+from collections import Counter
+import errno
+import fcntl
+import json
+import os
+from pathlib import Path
+import select
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+
+CLOCK = time.monotonic
+READY, BLOCKED, CHILD, CLOSED = ("qual-" + name for name in
+                               ("ready", "blocked", "child", "closed"))
+ALT_ON, ALT_OFF = b"\x1b[?1049h", b"\x1b[?1049l"
+MOUSE_ON, MOUSE_OFF = b"\x1b[?1000h", b"\x1b[?1000l"
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def executable(value):
+    path = Path(value)
+    if not path.is_absolute() or not path.is_file() or not os.access(path, os.X_OK):
+        raise argparse.ArgumentTypeError("expected an absolute executable file path")
+    return str(path.resolve())
+
+
+def session_pids(session):
+    pids = set()
+    for entry in Path("/proc").iterdir():
+        if entry.name.isdecimal():
+            try:
+                fields = (entry / "stat").read_text().rsplit(")", 1)[1].split()
+                if int(fields[3]) == session:
+                    pids.add(int(entry.name))
+            except (OSError, ValueError, IndexError):
+                continue
+    return pids
+
+
+class Terminal:
+    def __init__(self, binary, cwd, env, pyte):
+        self.screen = pyte.Screen(140, 42)
+        self.stream = pyte.ByteStream(self.screen)
+        self.output = bytearray()
+        self.master, self.slave = os.openpty()
+        try:
+            fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack("HHHH", 42, 140, 0, 0))
+            self.original = termios.tcgetattr(self.slave)
+
+            def controlling_terminal():
+                os.setsid()
+                fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+            self.process = subprocess.Popen(
+                [binary], cwd=cwd, env=env, stdin=self.slave, stdout=self.slave,
+                stderr=self.slave, preexec_fn=controlling_terminal,
+            )
+        except BaseException:
+            os.close(self.master)
+            os.close(self.slave)
+            raise
+
+    def pump(self, delay=0.05):
+        if select.select([self.master], [], [], delay)[0]:
+            try:
+                data = os.read(self.master, 65536)
+            except OSError as error:
+                if error.errno != errno.EIO:
+                    raise
+                return
+            self.output.extend(data)
+            self.stream.feed(data)
+
+    def has(self, *parts):
+        display = "\n".join(self.screen.display)
+        return all(part in display for part in parts)
+
+    def selected(self, issue, title=""):
+        return any("▌" in row[:58] and issue in row[:58] and title in row[:58]
+                   for row in self.screen.display)
+
+    def wait(self, name, predicate, timeout=15):
+        start = CLOCK()
+        while True:
+            self.pump()
+            # For a normal quit the predicate itself checks process exit.
+            # Sample first so exit between polls cannot look like failure.
+            exited = self.process.poll() is not None
+            if predicate():
+                return round((CLOCK() - start) * 1000)
+            if exited or CLOCK() - start >= timeout:
+                screen = "\n".join(row.rstrip() for row in self.screen.display if row.strip())
+                raise RuntimeError(f"{name} timed out or btui exited\n{screen}")
+
+    def key(self, keys, name, predicate):
+        start = CLOCK()
+        os.write(self.master, keys)
+        self.wait(name, predicate)
+        return round((CLOCK() - start) * 1000)
+
+    def restored(self, offset):
+        tail = self.output[offset:]
+        return (termios.tcgetattr(self.slave) == self.original
+                and ALT_OFF in tail and MOUSE_OFF in tail)
+
+    def close(self):
+        try:
+            if self.process.poll() is None:
+                self.process.kill()
+            self.process.wait(timeout=5)
+            for pid in session_pids(self.process.pid):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        finally:
+            os.close(self.master)
+            os.close(self.slave)
+
+
+def qualify_sync(args, root, workspace, git, env, command, pyte, calls, metrics):
+    reader, remote = root / "reader", root / "remote"
+    remote.mkdir()
+    url = remote.as_uri()
+    init_flags = ("--prefix", "qual", "--non-interactive", "--stealth",
+                  "--skip-hooks", "--skip-agents")
+
+    def bd(cwd, *argv):
+        return command([args.bd, *argv], cwd=cwd)
+
+    def clone():
+        reader.mkdir()
+        command([git, "init", "-q", "--template=", "-b", "main"], cwd=reader)
+        bd(reader, "init", *init_flags, "--remote", url)
+        bd(reader, "config", "set", "events-journal", "true")
+
+    def revision(cwd):
+        return json.loads(bd(cwd, "--readonly", "vc", "status", "--json"))["commit"]
+
+    def journal(cwd=reader):
+        rows = bd(cwd, "--readonly", "events", "tail", "--since", "0", "--json")
+        return [json.loads(row) for row in rows.splitlines()]
+
+    def show(cwd, issue):
+        return json.loads(bd(cwd, "--readonly", "show", issue, "--json"))[0]
+
+    def follower(tty):
+        live = session_pids(tty.process.pid)
+        return [argv for _, pid, argv in calls() if pid in live and "--follow" in argv]
+
+    def quit_cleanly(tty):
+        offset = len(tty.output)
+        tty.key(b"q", "normal exit", lambda: tty.process.poll() is not None)
+        tty.wait("terminal restoration on quit", lambda: tty.restored(offset))
+        require(tty.process.returncode == 0, f"btui exited with {tty.process.returncode}")
+        require(not session_pids(tty.process.pid), "orphaned PTY session processes")
+
+    def detail(tty, title, comment):
+        return BLOCKED in tty.screen.display[0] and tty.has(
+            "Issue detail", title, comment, "depends on", READY, "blocks", CHILD)
+
+    bd(workspace, "dolt", "remote", "add", "origin", url)
+    bd(workspace, "dolt", "push")
+    clone()
+    before = revision(reader)
+    launched = CLOCK()
+    tty = Terminal(args.btui, reader, env, pyte)
+    try:
+        tty.wait("initial clone list", lambda: tty.has("3/3 issues · active"))
+        tty.wait("clone follower", lambda: follower(tty))
+        tty.key(b"g", "first selection", lambda: tty.selected(READY))
+        tty.key(b"j", "select pull target", lambda: tty.selected(BLOCKED, "Blocked fixture"))
+        tty.key(b"\r", "open pull target", lambda: detail(
+            tty, "Blocked fixture", "Initial fixture comment"))
+
+        before_events = journal()
+        writer_before = journal(workspace)
+        bd(workspace, "update", BLOCKED, "--title", "Replicated title")
+        bd(workspace, "comments", "add", BLOCKED, "Replicated comment")
+        bd(workspace, "create", "--id", "qual-synced", "--title", "Replicated row",
+           "--type", "task", "--priority", "4")
+        writer_after = journal(workspace)
+        expected = [("update", BLOCKED), ("comment", BLOCKED), ("create", "qual-synced")]
+        head = writer_before[-1]["seq"] if writer_before else 0
+        actual = [(row["seq"], row["op"], row["issue_id"]) for row in writer_after[len(writer_before):]]
+        require(writer_after[:len(writer_before)] == writer_before and
+                actual == [(head + i, op, issue) for i, (op, issue) in enumerate(expected, 1)],
+                f"unexpected writer journal delta: {actual}")
+        metrics["writer_delta"] = actual
+        metrics["writer_new_events"] = len(writer_after) - len(writer_before)
+        bd(workspace, "dolt", "push")
+        require(revision(reader) == before and show(reader, BLOCKED)["title"] == "Blocked fixture",
+                "clone changed before explicit pull")
+        bd(reader, "dolt", "pull")
+        # Require the revision-triggered refresh before the first 30s reconciliation.
+        remaining = launched + 25 - CLOCK()
+        require(remaining > 0, "pull ran too close to periodic reconciliation")
+        metrics["pull_to_detail_ms"] = tty.wait("replicated open detail", lambda:
+            detail(tty, "Replicated title", "Replicated comment"), remaining)
+        require(CLOCK() - launched < 25, "detail convergence overlapped periodic reconciliation")
+        synced = revision(reader)
+        require(synced != before, "pull did not advance the clone revision")
+        require(journal() == before_events == [], "sync produced or replicated journal rows")
+        tty.key(b"\x1b", "replicated list and retained selection", lambda:
+                tty.selected(BLOCKED, "Replicated title") and
+                tty.has("4/4 issues · active", "Replicated row"))
+
+        # Accumulate accepted activity in this clone only. It will be replaced
+        # after a clean quit, without pushing these working-set changes.
+        for title in ("Local title one", "Local title two"):
+            bd(reader, "--dolt-auto-commit", "off", "update", BLOCKED, "--title", title)
+            tty.wait("clone-local title", lambda: tty.selected(BLOCKED, title), 8)
+        old_head = journal()[-1]["seq"]
+        require(old_head >= 2 and revision(reader) == synced, "expected clone-local journal history")
+        metrics["old_clone_head"] = old_head
+        quit_cleanly(tty)
+    finally:
+        tty.close()
+
+    retired = root / "retired-reader"
+    reader.rename(retired)
+    clone()
+    require(not journal(), "replacement clone inherited local history")
+    replacement_revision = revision(reader)
+    launched = CLOCK()
+    tty = Terminal(args.btui, reader, env, pyte)
+    try:
+        tty.wait("replacement list", lambda: tty.has("4/4 issues · active", "Replicated row"))
+        tty.wait("replacement follower", lambda: follower(tty))
+        argv, = follower(tty)
+        require(argv[argv.index("--since") + 1] == "0", "replacement follower reused a cursor")
+        tty.key(b"g", "replacement first selection", lambda: tty.selected(READY))
+        tty.key(b"j", "replacement replicated selection", lambda: tty.selected(BLOCKED, "Replicated title"))
+        tty.key(b"\r", "replacement detail", lambda: detail(
+            tty, "Replicated title", "Replicated comment"))
+        bd(reader, "--dolt-auto-commit", "off", "update", BLOCKED, "--title", "Fresh clone event")
+        metrics["fresh_event_to_detail_ms"] = tty.wait("first event on replacement clone", lambda:
+            detail(tty, "Fresh clone event", "Replicated comment"), 8)
+        rows = journal()
+        require(CLOCK() - launched < 25 and revision(reader) == replacement_revision and
+                len(rows) == 1 and rows[0]["seq"] < old_head,
+                "replacement check must observe a lower sequence without revision or periodic refresh")
+        metrics["new_clone_head"] = rows[0]["seq"]
+        quit_cleanly(tty)
+    finally:
+        tty.close()
+
+    for cwd in (workspace, reader, retired):
+        require(not command([git, "for-each-ref"], cwd=cwd),
+                "fixture Git repository acquired refs")
+        require(not command([git, "remote"], cwd=cwd), "fixture acquired a Git remote")
+
+
+def qualify(args, root, pyte, metrics):
+    workspace, home, bin_dir, git_bin, tmp = (
+        root / name for name in ("work", "home", "bin", "git-bin", "tmp")
+    )
+    for directory in (workspace, home, bin_dir, git_bin, tmp):
+        directory.mkdir()
+    git = shutil.which("git", path=os.defpath)
+    require(git, "Git is required on the system executable path")
+    (git_bin / "git").symlink_to(git)
+    env = dict(PATH=str(bin_dir), HOME=str(home), TMPDIR=str(tmp), LANG="C.UTF-8",
+               TERM="xterm-256color", XDG_CONFIG_HOME=str(home / "config"),
+               XDG_CACHE_HOME=str(home / "cache"), XDG_DATA_HOME=str(home / "data"),
+               XDG_STATE_HOME=str(home / "state"), GIT_CONFIG_NOSYSTEM="1",
+               GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0", GIT_ALLOW_PROTOCOL="",
+               BD_DISABLE_METRICS="1", BD_ACTOR="fixture", BTUI_UPDATE_CHECK="0")
+    setup_env = dict(env, PATH=os.pathsep.join(map(str, (bin_dir, git_bin))))
+
+    overrides = ("BD_ALLOW_MIGRATE", "BD_ALLOW_REMOTE_MIGRATE", "BD_IGNORE_SCHEMA_SKEW")
+    btui_env = setup_env if args.baseline else dict(setup_env, **dict.fromkeys(overrides, "1"))
+
+    def command(argv, cwd=workspace):
+        result = subprocess.run(argv, cwd=cwd, env=setup_env, stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=60)
+        require(result.returncode == 0, f"{argv[1:]} failed: {result.stderr}\n{result.stdout}")
+        return result.stdout.strip()
+
+    def bd(*argv):
+        return command([args.bd, *argv])
+
+    stamp = bd("--version")
+    require(stamp.startswith(f"bd version {args.version} ("), f"unexpected bd version: {stamp}")
+    metrics["bd_version"] = stamp
+    command([git, "init", "-q", "--template=", "-b", "main"])
+    for key, value in (("user.name", "PTY Fixture"), ("user.email", "fixture@example.test")):
+        command([git, "config", "--local", key, value])
+    # Stealth prevents bd init from making a Git bootstrap commit.
+    bd("init", "--prefix", "qual", "--non-interactive", "--stealth", "--skip-hooks", "--skip-agents")
+    if args.version != "1.2.2":
+        bd("config", "set", "events-journal", str(args.journal == "on").lower())
+    for priority, (issue, title) in enumerate((
+        (READY, "Ready fixture"), (BLOCKED, "Blocked fixture"),
+        (CHILD, "Child fixture"), (CLOSED, "Closed fixture"),
+    )):
+        bd("create", "--id", issue, "--title", title, "--type", "task",
+           "--priority", str(priority), "--description", "PTY qualification fixture", "--json")
+    bd("dep", "add", BLOCKED, READY)
+    bd("dep", "add", CHILD, BLOCKED)
+    bd("comments", "add", BLOCKED, "Initial fixture comment")
+    bd("close", CLOSED)
+
+    log, fixture = root / "bd.jsonl", root / "fixture.json"
+    log.touch()
+    leak = root / "sentinel-leaked"
+    retry_probe = args.features and args.journal == "off"
+    scripts = {
+        "bd": f"""import json, os, sys, time
+if any(key in os.environ for key in {overrides!r}):
+    open({str(leak)!r}, "a").close()
+    sys.exit("migration consent leaked into bd")
+args = sys.argv[1:]
+with open({str(log)!r}, "ab", buffering=0) as stream:
+    stream.write((json.dumps([time.monotonic(), os.getpid(), args]) + "\\n").encode())
+if "--readonly" not in args or "--json" not in args:
+    sys.exit("fixture wrapper requires readonly JSON")
+if {retry_probe!r} and args[1] == "version":
+    try:
+        open({str(root / 'probe-failed')!r}, "x").close()
+    except FileExistsError:
+        pass
+    else:
+        sys.exit("probe interrupted")
+# Extend a real legacy tree with a veto outside the display budget.
+if args[1:3] == ["dep", "tree"] and os.path.exists({str(root / 'deep-tree')!r}):
+    import subprocess
+    data = json.loads(subprocess.check_output([{args.bd!r}, *args]))
+    target = next(row for row in data if row["id"] == {READY!r})
+    data = [row for row in data if row["id"] != {READY!r}]
+    data.extend(dict(id="padding-" + str(i), depth=1) for i in range(500))
+    target["status"] = "blocked"
+    print(json.dumps(data + [target]))
+    sys.exit(0)
+# A feature-test marker changes only stored status in the real read
+# response. Keep timestamps and the independent flags response untouched.
+if args[1] in ("list", "show") and os.path.exists({str(root / 'veto')!r}):
+    import subprocess
+    data = json.loads(subprocess.check_output([{args.bd!r}, *args]))
+    for row in data:
+        if row["id"] == {READY!r}:
+            row["status"] = "blocked"
+    print(json.dumps(data))
+    sys.exit(0)
+os.execv({args.bd!r}, [{args.bd!r}, *args])
+""",
+        "codex": f"""import json, os, sys
+if any(key in os.environ for key in {overrides!r}):
+    open({str(leak)!r}, "a").close()
+    sys.exit("migration consent leaked into executor")
+with open({str(fixture)!r}, "w") as stream:
+    json.dump([os.getpid(), os.getcwd(), sys.argv[1:], os.tcgetpgrp(0)], stream)
+print("Fixture Codex awaiting return", flush=True)
+sys.exit(0 if sys.stdin.readline().strip() == "return" else 1)
+""",
+    }
+    # Bind the running interpreter so the children need no interpreter on PATH.
+    for name, body in scripts.items():
+        path = bin_dir / name
+        path.write_text(f"#!{sys.executable} -I\n{body}")
+        path.chmod(0o700)
+
+    def calls():
+        require(not leak.exists(), "migration consent leaked to a child")
+        records = [json.loads(line) for line in log.read_text().splitlines(keepends=True)
+                   if line.endswith("\n")]
+        for _, _, argv in records:
+            require("--readonly" in argv and "--json" in argv, f"unsafe adapter call: {argv}")
+            if args.baseline:
+                require(argv[1] != "version", "candidate probe detected in baseline mode")
+        return records
+
+    if args.sync:
+        qualify_sync(args, root, workspace, git, btui_env, command, pyte, calls, metrics)
+        calls()
+        return
+
+    def counts(since):
+        tally = Counter("revision" if argv[1:3] == ["vc", "status"] else argv[1]
+                        for at, _, argv in calls() if at >= since)
+        return {key: tally[key] for key in ("list", "show", "revision", "events")}
+
+    launched = CLOCK()
+    tty = Terminal(args.btui, workspace, btui_env, pyte)
+
+    def watchers(since=0):
+        live = session_pids(tty.process.pid)
+        return {pid for at, pid, argv in calls()
+                if at >= since and pid in live and "--follow" in argv}
+
+    def detail(issue, *parts):
+        return issue in tty.screen.display[0] and tty.has("Issue detail", *parts)
+
+    def write(*argv, during=None):
+        with tempfile.TemporaryFile(dir=tmp) as output:
+            with subprocess.Popen([args.bd, *argv], cwd=workspace, env=setup_env,
+                                  stdin=subprocess.DEVNULL, stdout=output,
+                                  stderr=subprocess.STDOUT) as writer:
+                try:
+                    if during:
+                        during()
+                    tty.wait(f"bd {argv[0]}", lambda: writer.poll() is not None, 45)
+                finally:
+                    if writer.poll() is None:
+                        writer.kill()
+                output.seek(0)
+                require(writer.returncode == 0, output.read().decode(errors="replace"))
+        return CLOCK()
+
+    try:
+        metrics["startup_ms"] = tty.wait("active list", lambda:
+                                         tty.has("3/3 issues · active", "Ready fixture"))
+        if args.journal == "on":
+            tty.wait("watcher startup", watchers)
+        tty.key(b"g", "first selection", lambda: tty.selected(READY))
+        if retry_probe:
+            probes = lambda: sum(argv[1] == "version" for _, _, argv in calls())
+            tty.wait("initial failed probe", lambda: tty.has("Read failed", "bd version"))
+            tty.key(b"f", "probe failure in filters", lambda: tty.has("Filters", "Read failed"))
+            require(not tty.has("r reload"), "filter error advertised an ineffective reload")
+            tty.key(b"\x1b", "exit failed filters", lambda: tty.selected(READY))
+            require(probes() == 1, "failed probe retried before refresh")
+            tty.key(b"W", "fail closed on probe error", lambda: tty.has("dismiss"))
+            require(not fixture.exists(), "failed probe reached executor")
+            tty.key(b"\x1b", "dismiss failure", lambda: not tty.has("dismiss"))
+            if args.detail_probe:
+                tty.key(b"\r", "open detail after failed probe", lambda: detail(READY, "Read failed")
+                        and not tty.has("loading…"))
+                require(probes() == 1, "detail navigation retried the probe")
+                tty.key(b"r", "retry probe from detail", lambda: detail(READY, "No blocking flag")
+                        and not tty.has("loading…"))
+                tty.key(b"\x1b", "return after probe recovery", lambda: tty.selected(READY)
+                        and tty.has("No blocking flag"))
+                metrics["detail_probe_retry"] = "passed"
+            else:
+                tty.key(b"r", "retry probe after refresh", lambda: tty.has("No blocking flag"))
+            require(probes() == 2, "expected exactly one probe retry")
+            metrics["probe_retry"] = "passed"
+        tty.key(b"j", "next selection", lambda: tty.selected(BLOCKED))
+        tty.key(b"\r", "enriched issue", lambda: detail(
+            BLOCKED, "Initial fixture comment", "depends on", READY, "blocks", CHILD))
+        if args.features:
+            modern = args.version == "1.4.0"
+            tty.wait("dependency check", lambda: tty.has(
+                "Dependency blocked" if modern else "Readiness unknown"))
+            require(not any("--explain" in argv for _, _, argv in calls()),
+                    "whole graph fetched before Why")
+            # Startup journal replay can supersede the first list. Each
+            # published list allows at most one batch, never one per row.
+            startup = calls()
+            batches = [argv for _, _, argv in startup if "--flags" in argv]
+            lists = sum(argv[1] == "list" for _, _, argv in startup)
+            require(bool(batches) == modern and len(batches) <= lists
+                    and all("--raw" not in a for a in batches),
+                    f"unexpected startup flag batches for {lists} lists: {batches}")
+            refusal = "dependency blocked" if modern else "Readiness unknown"
+            tty.key(b"W", "deny blocked work", lambda: tty.has("dismiss"))
+            require(not fixture.exists(), "blocked task reached executor")
+            if tty.has("Issue data unavailable or refreshing"):
+                # Journal replay can begin between checking the flag and W.
+                # This refusal is safe but cannot satisfy the dependency test.
+                tty.key(b"\x1b", "dismiss startup race", lambda: not tty.has("dismiss"))
+                tty.wait("settled dependency check", lambda: detail(BLOCKED,
+                         "Dependency blocked" if modern else "Readiness unknown")
+                         and not tty.has("loading…"))
+                tty.key(b"W", "deny after replay", lambda: tty.has("dismiss"))
+                require(not fixture.exists(), "blocked task reached executor after replay")
+                metrics["startup_refresh_refusal"] = True
+            require(tty.has(refusal, "dismiss"), "missing specific dependency refusal")
+            tty.key(b"\x1b", "dismiss refusal", lambda: not tty.has("dismiss"))
+            tty.key(b"y", "Why blocked", lambda: tty.has("Why", "Blocked by", READY))
+            tty.key(b"\r", "open blocker", lambda: detail(READY, "Ready fixture"))
+            tty.key(b"t", "nested tree", lambda: tty.has("Dependency tree", "Ready fixture"))
+            tty.key(b"\r", "open nested root", lambda: detail(READY, "Ready fixture"))
+            tty.key(b"\x1b", "nested tree return", lambda: tty.has("Dependency tree"))
+            tty.key(b"\x1b", "nested detail return", lambda: detail(READY, "Ready fixture"))
+            tty.key(b"\x1b", "back to Why", lambda: tty.has("Why", "Blocked by"))
+            tty.key(b"\x1b", "back to original", lambda: detail(BLOCKED, "Initial fixture"))
+            tty.key(b"t", "tree", lambda: tty.has("Dependency tree", READY))
+            tty.key(b"\x1b[D", "collapse", lambda: tty.has("▸") and not tty.has(READY))
+            tty.key(b"\x1b[C", "expand", lambda: tty.has(READY))
+            tty.key(b"j\r", "open tree child", lambda: detail(READY, "Ready fixture"))
+            tty.key(b"\x1b", "back to tree", lambda: tty.has("Dependency tree", READY))
+            tty.key(b"\x1b", "close tree", lambda: detail(BLOCKED, "Initial fixture"))
+            tty.key(b"h", "history availability", lambda: tty.has(
+                "Disabled:" if modern else "Unsupported:"))
+            tty.key(b"\x1b", "leave history", lambda: detail(BLOCKED))
+            tty.key(b"\x1b", "back to list", lambda: tty.selected(BLOCKED))
+            tty.key(b"f", "filter editor", lambda: tty.has(
+                "status=open" if modern else "Unsupported:"))
+            if modern:
+                tokens = ["state=open", "state=closed", "id=" + READY, "id=" + BLOCKED]
+                expected = json.loads(bd("--readonly", "list", "--json", "--limit", "0",
+                                         *("--" + token for token in tokens), "--sort", "priority"))
+                tty.key(("\r".join(tokens)+"\r\r").encode(), "combined filters", lambda:
+                        tty.has("2/2 issues", *[row["id"] for row in expected])
+                        and tty.selected(BLOCKED))
+                require([row["id"] for row in expected] == [READY, BLOCKED],
+                        "unexpected reference filter result")
+                tty.key(b"/blocked\r", "instant search", lambda: tty.has("1/2 issue"))
+                tty.key(b"x", "clear search", lambda: tty.has("2/2 issues"))
+                tty.key(b"s", "sorted union", lambda: tty.has("updated", "Dependency blocked")
+                        and not tty.has("refreshing") and tty.selected(BLOCKED))
+                reference = json.loads(bd("--readonly", "list", "--json", "--limit", "0",
+                                         *("--" + token for token in tokens), "--sort", "updated", "--reverse"))
+                visible = [next(i for i, row in enumerate(tty.screen.display)
+                                if item["id"] in row[:58] and "P" in row[:8])
+                           for item in reference]
+                require(len(visible) == 2 and visible == sorted(visible), "sorted union differs from bd")
+                empty = json.loads(bd("--readonly", "list", "--json", "--limit", "0",
+                                      *("--" + token for token in tokens[1:]), "--sort", "updated", "--reverse"))
+                require(empty == [], "expected empty reference from bd")
+                tty.key(b"f\x1b[3~\r", "remove one", lambda:
+                        tty.has("0/0 issues", "state=closed") and not tty.has("state=open"))
+                tty.key(b"fx\r", "reset filters", lambda: tty.has("3/3 issues") and not tty.has("refreshing"))
+                tty.key(b"ss", "restore priority", lambda: tty.has("priority", "3/3 issues")
+                        and not tty.has("refreshing"))
+                tty.key(b"gj", "reselect blocked", lambda: tty.selected(BLOCKED) and tty.has("Dependency blocked"))
+                tty.key(b"w", "deny after refresh", lambda: tty.has("dependency blocked", "dismiss"))
+                tty.key(b"\x1b", "dismiss refreshed refusal", lambda: not tty.has("dismiss"))
+                tty.key(b"j", "dependency cascade", lambda: tty.selected(CHILD) and tty.has("Dependency blocked"))
+                tty.key(b"k", "return to blocked", lambda: tty.selected(BLOCKED))
+                require(not fixture.exists(), "refreshed blocked task reached executor")
+            else:
+                require(not tty.has("r reload"), "unsupported filters advertised a reload")
+                tty.key(b"\x1b", "unsupported filters", lambda: tty.selected(BLOCKED))
+                require(not any("versions" in a or "--flags" in a for _,_,a in calls()),
+                        "unsupported commands sent to legacy CLI")
+            tty.key(b"\r", "return to detail", lambda: detail(BLOCKED, "Initial fixture"))
+            if retry_probe:
+                require(probes() == 2, "successful version was not cached")
+            metrics["features"] = "passed"
+        if args.selective:
+            # Keep both the selected row and vc status unchanged. A replay of
+            # this unrelated update should need a list, but no enriched show.
+            start = CLOCK()
+            tty.wait("settled detail", lambda: CLOCK()-start >= 4)
+            def commit():
+                return json.loads(bd("--readonly", "vc", "status", "--json"))["commit"]
+            before = commit()
+            start = CLOCK()
+            write("--dolt-auto-commit", "off", "update", CLOSED, "--title", "Unrelated change")
+            tty.wait("unrelated event list", lambda: counts(start)["list"] > 0, 8)
+            observed = CLOCK()
+            tty.wait("settled cache", lambda: CLOCK()-observed >= 5)
+            require(CLOCK()-launched < 29 and before == commit(), "overlapping reconciliation")
+            metrics["unrelated_calls"] = counts(start)
+            # Simulate incomplete writer coverage. Neither the head nor the
+            # commit should advance. Only periodic reconciliation can catch up.
+            def journal():
+                return bd("--readonly", "events", "tail", "--since", "0", "--json")
+            previous = journal()
+            command_env = dict(setup_env, BD_EVENTS_JOURNAL="0")
+            subprocess.run([args.bd, "--dolt-auto-commit", "off", "update", BLOCKED,
+                            "--title", "Unjournaled change"], cwd=workspace, env=command_env,
+                           capture_output=True, timeout=30, check=True)
+            require(previous == journal() and before == commit(), "unexpected journal or revision change")
+            metrics["reconcile_ms"] = tty.wait("periodic refresh", lambda:
+                detail(BLOCKED, "Unjournaled change"), 40)
+        tty.key(b"\t\r", "follow dependent",
+                lambda: detail(CHILD, "Child fixture", "depends on", BLOCKED))
+        tty.key(b"\r", "follow dependency back", lambda:
+                detail(BLOCKED, "Initial fixture comment"))
+        tty.key(b"\r", "follow prerequisite", lambda: detail(READY, "Ready fixture"))
+        tty.key(b"\x1b", "return to browser", lambda: tty.has("task browser"))
+        tty.key(b"2", "ready view", lambda: tty.has("1/1 issue · ready", "Ready fixture"))
+        if args.features and args.version == "1.4.0":
+            args_ready = ["--ready", "--status=open", "--status=blocked", "--sort", "priority"]
+            rows = json.loads(bd("--readonly", "list", "--json", "--limit", "0", *args_ready))
+            require([item["id"] for item in rows] == [READY], "unexpected reference ready set")
+            tty.key(b"fstatus=open\rstatus=blocked\r\r", "ready union", lambda:
+                    tty.has("1/1 issue · ready", "No blocking flag", "status=blocked")
+                    and tty.selected(READY) and not tty.has("refreshing"))
+            tty.key(b"fx\r", "clear ready filters", lambda:
+                    tty.has("1/1 issue · ready", "No blocking flag") and not tty.has("status=blocked"))
+        tty.key(b"3", "closed view", lambda: tty.has("1/1 issue · closed", "Unrelated change" if args.selective else "Closed fixture"))
+        tty.key(b"1", "active view", lambda: tty.has("3/3 issues · active"))
+        tty.key(b"g", "reset selection", lambda: tty.selected(READY))
+        tty.key(b"j", "select burst target", lambda: tty.selected(BLOCKED))
+
+        start = CLOCK()
+        tty.wait("settle before idle measurement", lambda: CLOCK() - start >= 2)
+        start = CLOCK()
+        tty.wait("idle measurement", lambda: CLOCK() - start >= 8)
+        metrics["idle_seconds"] = round(CLOCK() - start, 2)
+        metrics["idle_calls"] = counts(start)
+
+        def input_during_burst():
+            metrics["burst_input_ms"] = [
+                tty.key(b"k", "input during write", lambda: tty.selected(READY)),
+                tty.key(b"j", "input back to burst target", lambda: tty.selected(BLOCKED)),
+            ]
+
+        start = CLOCK()
+        for index in range(1, 9):
+            title = f"Burst fixture {index:02}"
+            completed = write("update", BLOCKED, "--title", title,
+                              during=input_during_burst if index == 1 else None)
+        tty.wait("final burst title and preserved selection",
+                 lambda: tty.selected(BLOCKED, title), timeout=45)
+        metrics["burst_ms"] = round((CLOCK() - start) * 1000)
+        metrics["burst_final_write_to_screen_ms"] = max(0, round((CLOCK() - completed) * 1000))
+        metrics["burst_calls"] = counts(start)
+        tty.key(b"\r", "open updated issue", lambda: detail(BLOCKED, title, "Initial fixture comment"))
+        write("comments", "add", BLOCKED, "External fixture comment")
+        metrics["comment_refresh_ms"] = tty.wait(
+            "external comment in open detail", lambda: detail(BLOCKED, "External fixture comment"), 45)
+
+        if args.journal == "on":
+            active = watchers()
+            require(len(active) == 1, f"expected one live watcher, found {sorted(active)}")
+            old = active.pop()
+            killed = CLOCK()
+            os.kill(old, signal.SIGKILL)
+            tty.wait("visible watcher failure", lambda: tty.has("Event feed:", "bd events stopped"))
+            write("update", BLOCKED, "--title", "Watcher loss fixture")
+            tty.wait("update across watcher loss", lambda: detail(BLOCKED, "Watcher loss fixture"), 45)
+            tty.wait("replacement watcher", lambda: old not in watchers() and watchers(killed), 45)
+            metrics["watcher_restart_ms"] = round((min(
+                at for at, pid, _ in calls() if pid in watchers(killed)) - killed) * 1000)
+            resumed = next(argv for at, pid, argv in calls() if pid in watchers(killed))
+            metrics["resume_cursor"] = int(resumed[resumed.index("--since") + 1])
+            if args.recovery:
+                require(metrics["resume_cursor"] > 0, "no accepted checkpoint on restart")
+                # Drain replay and stay clear of the 30s reconciliation deadline.
+                settle = CLOCK()
+                tty.wait("quiet feed", lambda: CLOCK()-settle >= 3 and
+                         3 < (CLOCK()-launched) % 30 < 18, 22)
+                replacement, = watchers(killed)
+                deadline = launched + ((CLOCK()-launched)//30 + 1)*30 - 1
+                revision = lambda: json.loads(bd("--readonly", "vc", "status", "--json"))["commit"]
+                before = revision()
+                write("--dolt-auto-commit", "off", "update", BLOCKED, "--title", "Recovered watcher fixture")
+                require(revision() == before, "revision changed in event-only test")
+            else:
+                write("update", BLOCKED, "--title", "Recovered watcher fixture")
+            metrics["post_recovery_update_ms"] = tty.wait(
+                "refresh after watcher restart", lambda: detail(BLOCKED, "Recovered watcher fixture"), 6 if args.recovery else 45)
+            if args.recovery:
+                require(CLOCK() < deadline, "event-only recovery overlapped periodic reconciliation")
+                require(replacement in watchers(killed), "replacement watcher exited during observation")
+                metrics["recovery_margin_ms"] = round((deadline - CLOCK()) * 1000)
+        else:
+            # Even a disabled journal is probed again every 30 seconds.
+            # A probe in progress must exit before the handoff.
+            tty.wait("disabled journal probe exit", lambda: not watchers(), 3)
+            metrics["watcher_restart_ms"] = None
+
+        tty.key(b"\x1b", "leave issue", lambda: tty.has("task browser"))
+        tty.key(b"2", "select ready issue", lambda: tty.has("1/1 issue · ready") and tty.selected(READY))
+        if not args.baseline:
+            tty.wait("positive dependency check", lambda: tty.has("No blocking flag"))
+        handoff = len(tty.output)
+        tty.key(b"W", "foreground fixture",
+                lambda: b"Fixture Codex awaiting return" in tty.output[handoff:])
+        pid, cwd, prompt, foreground_group = json.loads(fixture.read_text())
+        require(cwd == str(workspace) and len(prompt) == 1 and READY in prompt[0],
+                "foreground fixture received unexpected cwd or task prompt")
+        require(pid in session_pids(tty.process.pid) and foreground_group == os.getpgid(pid),
+                "fixture did not inherit the foreground terminal")
+        require(tty.restored(handoff) and not watchers(),
+                "foreground fixture inherited TUI terminal modes or a live watcher")
+        write("update", READY, "--title", "Changed during handoff")
+        if args.recovery:
+            for key, value in (("retain-days", "0"), ("retain-rows", "0"), ("auto-prune", "false")):
+                bd("config", "set", "events-journal-" + key, value)
+            rows = bd("--readonly", "events", "tail", "--since", "0", "--json")
+            head = json.loads(rows.splitlines()[-1])["seq"]
+            bd("events", "prune", "--before", str(head + 1))
+        returned = len(tty.output)
+        metrics["foreground_return_ms"] = tty.key(
+            b"return\n", "foreground return", lambda: ALT_ON in tty.output[returned:]
+            and MOUSE_ON in tty.output[returned:] and tty.has(f"returned from {READY}"))
+        require(termios.tcgetattr(tty.slave) != tty.original, "btui did not resume raw mode")
+        if args.recovery:
+            tty.key(b"g", "dismiss success and check pruning", lambda: tty.has("event history expired"))
+            tty.wait("watcher after pruning", lambda: any(
+                pid in watchers() and argv[argv.index("--since")+1] == str(head)
+                for _,pid,argv in calls() if "--follow" in argv), 40)
+            metrics["pruned_head"] = head
+        elif args.journal == "on":
+            tty.wait("watcher after foreground return", watchers)
+
+        tty.wait("fresh foreground baseline", lambda: tty.selected(READY, "Changed during handoff"))
+
+        if not args.recovery and not args.baseline:
+            tty.key(b"g", "post-handoff flags", lambda: tty.has("No blocking flag"))
+        if args.features and args.version == "1.2.2":
+            tty.key(b"1", "active after handoff", lambda: tty.has("3/3 issues · active", "No blocking flag"))
+            tty.key(b"j", "parent of ready issue", lambda: tty.selected(BLOCKED))
+            (root / "deep-tree").touch()
+            tty.key(b"t", "legacy tree cutoff", lambda: tty.has("Dependency tree", "[truncated]", "padding-"))
+            require(not tty.has(READY), "vetoed child unexpectedly visible")
+            tty.key(b"\x1b", "exit truncated tree", lambda: tty.selected(BLOCKED))
+            tty.key(b"g", "ready membership retained", lambda: tty.selected(READY) and tty.has("No blocking flag"))
+            for key in (b"w", b"W"):
+                launched_at = fixture.stat().st_mtime_ns
+                tty.key(key, "hidden tree veto", lambda: tty.has("is blocked", "dismiss"))
+                require(fixture.stat().st_mtime_ns == launched_at, "hidden blocked issue launched")
+                tty.key(b"\x1b", "dismiss hidden veto", lambda: not tty.has("dismiss"))
+            metrics["hidden_tree_veto"] = "passed"
+        if args.features and args.version == "1.4.0" and args.journal == "on":
+            tty.key(b"1", "active after handoff", lambda: tty.has("3/3 issues · active", "No blocking flag"))
+            tty.key(b"\r", "open eligible issue", lambda: detail(READY, "Changed during handoff", "No blocking flag")
+                    and not tty.has("loading…"))
+            # Deliver an unrelated journal notification without moving the
+            # revision. Only a status comparison can detect this discrepancy.
+            (root / "veto").touch()
+            write("--dolt-auto-commit", "off", "update", CLOSED, "--title", "Unrelated notification")
+            tty.wait("same-timestamp veto", lambda: detail(READY, " blocked ", "No blocking flag")
+                     and not tty.has("loading…"), 12)
+            for key in (b"w", b"W"):
+                launched_at = fixture.stat().st_mtime_ns
+                tty.key(key, "stored status refusal", lambda: tty.has("is blocked", "dismiss"))
+                require(fixture.stat().st_mtime_ns == launched_at, "blocked executor started")
+                tty.key(b"\x1b", "dismiss status refusal", lambda: not tty.has("dismiss"))
+            metrics["status_veto"] = "passed"
+        shutdown = len(tty.output)
+        tty.key(b"q", "normal exit", lambda: tty.process.poll() is not None)
+        tty.wait("terminal restoration on quit", lambda: tty.restored(shutdown))
+        require(tty.process.returncode == 0, f"btui exited with {tty.process.returncode}")
+        orphans = sorted(session_pids(tty.process.pid))
+        require(not orphans, f"orphaned PTY session processes: {orphans}")
+        metrics["orphan_pids"] = orphans
+        metrics["total_btui_calls"] = counts(0)
+        metrics["event_pids"] = [pid for _, pid, argv in calls() if "--follow" in argv]
+        require(not command([git, "for-each-ref", "--format=%(objectname)", "refs/heads"]),
+                "fixture Git repository acquired a commit")
+    finally:
+        tty.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("btui", type=executable)
+    parser.add_argument("bd", type=executable)
+    parser.add_argument("version", help="expected bd version")
+    parser.add_argument("journal", choices=("on", "off"))
+    parser.add_argument("--baseline", action="store_true", help="f8126c0 comparison only")
+    parser.add_argument("--detail-probe", action="store_true", help="retry failed probe from detail in journal-off feature checks")
+    parser.add_argument("--features", action="store_true", help="exercise read-only issue tools")
+    parser.add_argument("--selective", action="store_true", help="measure unrelated activity and missed writes")
+    parser.add_argument("--recovery", action="store_true", help="require checkpoint resume and test pruning")
+    parser.add_argument("--sync", action="store_true", help="test filesystem-only sync and clone restart")
+    args = parser.parse_args()
+    if args.detail_probe and (not args.features or args.journal != "off"):
+        parser.error("--detail-probe requires --features with journal off")
+    if args.baseline and (args.features or args.recovery or args.sync):
+        parser.error("baseline supports only standard and selective measurements")
+    if args.sync and (args.version != "1.4.0" or args.journal != "on"
+                      or args.selective or args.recovery or args.features):
+        parser.error("--sync requires 1.4.0 with journal on and runs on its own")
+    if (args.recovery or args.selective) and args.journal != "on":
+        parser.error("extended checks require the journal on")
+    if args.version == "1.2.2" and args.journal == "on":
+        parser.error("bd 1.2.2 has no events journal")
+    try:
+        import pyte
+    except ImportError:
+        parser.error("pyte is required in the Python environment running this script")
+    metrics = {"journal": args.journal, "build": "f8126c0" if args.baseline else "candidate"}
+    try:
+        with tempfile.TemporaryDirectory(prefix="btui-pty-", dir="/tmp") as directory:
+            qualify(args, Path(directory), pyte, metrics)
+        metrics["result"] = "passed"
+    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+        print(error, file=sys.stderr)
+        metrics["result"] = "failed"
+    print(json.dumps(metrics, indent=2))
+    return metrics["result"] != "passed"
+
+
+if __name__ == "__main__":
+    sys.exit(main())

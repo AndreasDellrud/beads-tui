@@ -4,7 +4,9 @@ This compact knowledge base records durable product and architecture decisions. 
 
 - [Product](product.md) — audience, first release, and deliberate exclusions
 - [Architecture](architecture.md) — current implementation boundaries and data flow
+- [Optional Beads reads](architecture.md#optional-beads-reads) — capability checks, dependency guards and navigation
 - [Updates](updates.md) — stable release checks, opt-out, network limits, and manual installation
 - [Releasing](releasing.md) — installation, CI, artifact construction, and publication boundary
-- [Beads 1.3 migration](beads-1.3-migration.md) — legacy/enveloped JSON qualification, optional event monitoring, and remaining replay/recovery work
+- [Beads CLI compatibility](beads-compatibility.md) — embedded and standalone tests through 1.4.0, proxy and migration limits, recovery and performance evidence
+- [Beads 1.3 migration](beads-1.3-migration.md) — legacy/enveloped JSON qualification, optional event monitoring, and original replay gates
 - [Log](log.md) — chronological documentation changes
