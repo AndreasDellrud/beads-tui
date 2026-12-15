@@ -518,7 +518,11 @@ struct HerdrAgent {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::VecDeque, os::unix::process::ExitStatusExt, sync::Mutex};
+    #[cfg(unix)]
+    use std::os::unix::process::ExitStatusExt;
+    #[cfg(windows)]
+    use std::os::windows::process::ExitStatusExt;
+    use std::{collections::VecDeque, sync::Mutex};
 
     use super::*;
 
@@ -550,9 +554,20 @@ mod tests {
         }
     }
 
+    fn exit_status(code: i32) -> ExitStatus {
+        #[cfg(unix)]
+        {
+            ExitStatus::from_raw(code << 8)
+        }
+        #[cfg(windows)]
+        {
+            ExitStatus::from_raw(code as u32)
+        }
+    }
+
     fn output(code: i32, stdout: &str, stderr: &str) -> Output {
         Output {
-            status: ExitStatus::from_raw(code << 8),
+            status: exit_status(code),
             stdout: stdout.as_bytes().to_vec(),
             stderr: stderr.as_bytes().to_vec(),
         }
@@ -661,7 +676,7 @@ mod tests {
 
     #[test]
     fn foreground_launch_passes_cwd_and_prompt_without_a_shell() {
-        let runner = FakeRunner::new(Vec::new(), vec![ExitStatus::from_raw(0)]);
+        let runner = FakeRunner::new(Vec::new(), vec![exit_status(0)]);
         let launcher = WorkLauncher::with_runner(runner);
         launcher
             .launch_foreground(&request(), AgentKind::Codex)
@@ -902,7 +917,7 @@ mod tests {
 
     #[test]
     fn foreground_nonzero_exit_is_recoverable() {
-        let runner = FakeRunner::new(Vec::new(), vec![ExitStatus::from_raw(7 << 8)]);
+        let runner = FakeRunner::new(Vec::new(), vec![exit_status(7)]);
         let launcher = WorkLauncher::with_runner(runner);
 
         let error = launcher
